@@ -679,11 +679,34 @@ impl<D: DataSource> Presenter<D> {
                 .is_some_and(|s| s.reader_dragging)
     }
 
+    /// The sheet's exit from where it is at `now`, showing what it shows.
+    pub(super) fn sheet_exit(&self, sheet: &Sheet, now: f64) -> Closing {
+        let (x, width) = self.sheet_span();
+        let from = self.sheet_top_at(sheet, now);
+        Closing {
+            shown: sheet.shown,
+            handle: sheet.handle,
+            top_inset: sheet.top_inset,
+            x,
+            width,
+            top: Glide::new(from, self.viewport.1, now, EXIT_MS, Curve::Accelerate),
+            from,
+            scale: (self.stage.preview.as_ref()).map_or(1.0, |p| p.sheet_scale(sheet.modal)),
+            scheme: sheet.scheme,
+            // Its bar where the sheet's last picture is of the route it closes with
+            bar: (sheet.bar.clone())
+                .filter(|(route, _)| *route == sheet.shown)
+                .map(|(_, tape)| tape),
+            corners: sheet.corners,
+        }
+    }
+
     /// The person dismissed the sheet `modal` opened (a press on its scrim,
     /// a drag out of the window): it closes whole, with what was pushed
     /// inside it, as a sheet swiped down on iOS does. A root that hears
     /// `navigate` is sent to the location beneath the sheet; else Back goes
     /// once for each route the sheet holds, each in Back's order (D6).
+    /// Either way it slides out as it was, showing the route it showed.
     fn dismiss_sheet(&mut self, modal: NodeKey, now: f64) {
         let kernel = self.host.kernel();
         let visit = (kernel.node_by_key(modal))
@@ -708,10 +731,21 @@ impl<D: DataSource> Presenter<D> {
             }
             return;
         }
+        // The exit is taken before the Backs: each one's commit shows the route beneath and
+        // may place the sheet again. A dispatch leaves the clock at this time, where the exit
+        // under a root that hears `navigate` is taken.
+        let at = now.max(self.host.now());
+        if let Some(i) = self.stage.sheets.iter().position(|s| s.modal == modal) {
+            self.stage.sheets[i].dismissed = Some(self.sheet_exit(&self.stage.sheets[i], at));
+        }
         for _ in 0..routes.max(1) {
             if !self.stage.seen.contains(&modal) || !self.system_back(now) {
                 break;
             }
+        }
+        // A sheet a Back handler kept shows the route now on top.
+        if let Some(sheet) = self.stage.sheets.iter_mut().find(|s| s.modal == modal) {
+            sheet.dismissed = None;
         }
     }
 

@@ -310,3 +310,225 @@ impl crate::fields::FieldMetrics for Metrics {
         [width.unwrap_or(100.0), face.size * 1.25, face.size]
     }
 }
+
+/// The stage tests' source with a root that hears `navigate`.
+fn hearing(source: &str) -> String {
+    source
+        .replace(
+            "  action open(",
+            "  action follow(url: string)\n    nav = go(nav, url)\n  action open(",
+        )
+        .replace(
+            r#"navigationBack="back""#,
+            r#"navigationBack="back" navigate=follow"#,
+        )
+}
+
+/// A sheet the person dismisses slides out from where it was, showing the
+/// route it showed and that route's bar: by its scrim or a drag out of the
+/// window, whether its root hears `navigate` or Back pops its routes one by
+/// one.
+#[test]
+fn dismissing_a_sheet_slides_out_the_route_it_showed() {
+    let source = super::APP.replace(
+        r#"            text "Settings, inside the sheet" testId="settings-body""#,
+        r##"            header
+              text "Settings" role="heading"
+            text "Settings, inside the sheet" testId="settings-body"
+            box testId="settings-marker" width="100%" height=20 background-color="#ff0000""##,
+    );
+    let navigate = hearing(&source);
+    let three = source
+        .replace(r#"      settings "/info/settings""#, "      settings \"/info/settings\"\n        advanced \"/info/settings/advanced\"")
+        .replace(
+            r#"        if e.name == "form""#,
+            r#"            button press=open("/info/settings/advanced") testId="open-advanced" height=40
+              text "Advanced"
+        if e.name == "advanced"
+          column navigationKey=`${e.id}` testId="route-advanced" position="absolute" inset=0
+            text "Advanced settings"
+        if e.name == "form""#,
+        );
+    // The sheet is taller while its own route is on top: the first Back places it again.
+    let taller = source.replace(
+        r#"navigationDetent="medium large" testId="route-info""#,
+        r#"navigationDetent=(top(nav).name == "info" ? "large" : "medium") testId="route-info""#,
+    );
+    let cases = [
+        ("scrim, Back only", &source, false, false, true),
+        ("scrim, navigate", &navigate, false, false, false),
+        ("scrim, three routes", &three, true, false, false),
+        ("scrim, a detent by route", &taller, false, false, false),
+        ("drag, Back only", &source, false, true, false),
+    ];
+    let run = |(case, source, third, drag, check_pixels): (&str, &String, bool, bool, bool)| {
+        let mut p = phone_source(source);
+        tap(&mut p, "open-info");
+        after(&mut p, 1000.);
+        tap(&mut p, "open-settings");
+        after(&mut p, 1000.);
+        let route = if third {
+            tap(&mut p, "open-advanced");
+            after(&mut p, 1000.);
+            "route-advanced"
+        } else {
+            "route-settings"
+        };
+        let shown = p.host().kernel().node(id(&p, route)).unwrap().key;
+        let marker = check_pixels.then(|| rect(&mut p, "settings-marker"));
+        // The page above the sheet, under its scrim.
+        let dimmed = red(&mut p, 206, 300);
+        let rest = p.top_sheet().unwrap().1 .1;
+        let now = p.host().now();
+        let from = if drag {
+            let y = rest + 10.;
+            p.pointer_down(206., y, now).unwrap();
+            p.pointer_move(206., y + 10., now + 10.).unwrap();
+            p.pointer_move(206., y + 300., now + 60.).unwrap();
+            let dragged = p.top_sheet().unwrap().1 .1;
+            assert!(dragged > rest, "{case}");
+            p.pointer_up(206., y + 300., now + 70.).unwrap();
+            dragged
+        } else {
+            p.pointer_down(206., rest - 20., now).unwrap();
+            p.pointer_up(206., rest - 20., now + 16.).unwrap();
+            rest
+        };
+        p.run_commands(|| ());
+        assert!(!has(&p, route) && !has(&p, "route-info"), "{case}");
+        let home = p.host().route_visibility(id(&p, "route-home"));
+        assert_eq!(home, (false, false), "{case}");
+        let [closing] = p.stage.closing.as_slice() else {
+            panic!("{case}: {} closing sheets", p.stage.closing.len());
+        };
+        assert_eq!(closing.shown, shown, "{case}");
+        assert!(near(closing.from, from), "{case}");
+        assert_eq!(closing.bar.is_some(), !third, "{case}");
+        assert!(p.stage.shift.is_none(), "{case}: the pop inside it ended");
+        after(&mut p, 60.);
+        assert!(p.stage_moving(), "{case}");
+        let fading = red(&mut p, 206, 300);
+        assert!(dimmed < fading && fading < 255, "{case}: {dimmed} {fading}");
+        let top = p.stage.closing[0].top.at(p.host().now());
+        assert!(top > from, "{case}");
+        if let Some((_, y, _, height)) = marker {
+            let frame = p.frame();
+            let pixel = frame
+                .pixel(206, (y + height / 2. + top - from) as u32)
+                .unwrap();
+            assert_eq!(
+                [pixel.red(), pixel.green(), pixel.blue()],
+                [255, 0, 0],
+                "{case}"
+            );
+        }
+        after(&mut p, 1000.);
+        assert!(!p.stage_moving(), "{case}");
+        assert!(p.top_sheet().is_none(), "{case}");
+    };
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(move || run(case));
+        }
+    });
+}
+
+/// A sheet dismissed while it glides leaves from where the release found it,
+/// under either kind of root.
+#[test]
+fn a_gliding_sheet_leaves_from_where_its_dismissal_found_it() {
+    for source in [hearing(super::APP), super::APP.to_string()] {
+        // A route pushed and painted while the sheet still rises.
+        let mut p = phone_source(&source);
+        tap(&mut p, "open-info");
+        after(&mut p, 50.);
+        tap(&mut p, "open-settings");
+        after(&mut p, 16.);
+        let now = p.host().now();
+        let top = p.stage.sheets[0].top;
+        assert!(top.at(now) - top.at(now + 16.) > 1., "it is rising");
+        p.pointer_down(206., 100., now).unwrap();
+        p.pointer_up(206., 100., now + 16.).unwrap();
+        p.run_commands(|| ());
+        assert!(!has(&p, "route-info"));
+        assert!(near(p.stage.closing[0].from, top.at(now + 16.)));
+    }
+}
+
+/// A route pushed since the last paint has no drawing to leave with: the
+/// sheet slides out showing the route it drew.
+#[test]
+fn a_sheet_dismissed_before_it_paints_a_new_route_leaves_with_the_one_it_drew() {
+    let mut p = phone_source(super::APP);
+    tap(&mut p, "open-info");
+    after(&mut p, 1000.);
+    let drawn = p.top_sheet().unwrap();
+    let drawn = (p.host().kernel().node(drawn.0).unwrap().key, drawn.1 .1);
+    let now = p.host().now();
+    p.pointer_down(206., drawn.1 - 20., now).unwrap();
+    let open = id(&p, "open-settings");
+    assert_eq!(p.host.dispatch_at(open, Event::Press, now), None);
+    assert_eq!(p.after_commit(), None);
+    assert!(has(&p, "route-settings"));
+    p.pointer_up(206., drawn.1 - 20., now + 16.).unwrap();
+    p.run_commands(|| ());
+    assert!(!has(&p, "route-info"));
+    let [closing] = p.stage.closing.as_slice() else {
+        panic!("{} closing sheets", p.stage.closing.len());
+    };
+    assert_eq!(closing.shown, drawn.0);
+}
+
+/// System Back from a route pushed inside a sheet pops that route alone. A
+/// dismissal a Back handler stops leaves the sheet showing its own route,
+/// which it later closes with.
+#[test]
+fn a_sheet_kept_by_back_closes_later_with_its_current_route() {
+    let source = super::APP
+        .replace(
+            "  action back",
+            "  action stay\n    nav = nav\n  action back",
+        )
+        .replace(
+            r#"            button press=back testId="info-close""#,
+            r#"            button id="back" press=stay height=40
+              text "Stay"
+            button press=back testId="info-close""#,
+        );
+    let mut p = phone_source(&source);
+    tap(&mut p, "open-info");
+    after(&mut p, 1000.);
+    let info = id(&p, "route-info");
+    tap(&mut p, "open-settings");
+    after(&mut p, 1000.);
+
+    assert!(p.system_back(p.host().now()));
+    p.run_commands(|| ());
+    assert!(!has(&p, "route-settings"));
+    assert_eq!(p.top_sheet().unwrap().0, info);
+    assert!(p.stage.closing.is_empty());
+    let shift = p.stage.shift.as_ref().unwrap();
+    assert_eq!(shift.sheet, Some(p.host().kernel().node(info).unwrap().key));
+    assert!(!shift.forward);
+    after(&mut p, 1000.);
+    tap(&mut p, "open-settings");
+    after(&mut p, 1000.);
+
+    let top = p.top_sheet().unwrap().1 .1;
+    let now = p.host().now();
+    p.pointer_down(206., top - 20., now).unwrap();
+    p.pointer_up(206., top - 20., now + 16.).unwrap();
+    p.run_commands(|| ());
+    assert!(!has(&p, "route-settings"));
+    assert_eq!(p.top_sheet().unwrap().0, info);
+    assert!(p.stage.closing.is_empty());
+    after(&mut p, 1000.);
+
+    let shown = p.host().kernel().node(info).unwrap().key;
+    tap(&mut p, "info-close");
+    assert!(!has(&p, "route-info"));
+    let [closing] = p.stage.closing.as_slice() else {
+        panic!("expected one closing sheet");
+    };
+    assert_eq!(closing.shown, shown);
+}

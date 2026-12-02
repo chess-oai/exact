@@ -5,7 +5,7 @@
   "id": "dev.exact.docs",
   "start_url": "/",
   "display": "standalone",
-  "data": ["markdown-ignore"],
+  "data": ["markdown-ignore", "home-section"],
   "app": {
     "id": "dev.exact.docs",
     "name": "Exact Docs"
@@ -17,6 +17,12 @@
           "link": {
             "rel": "stylesheet",
             "href": "/assets/scrollbar.css"
+          }
+        },
+        {
+          "script": {
+            "async": true,
+            "src": "/assets/analytics.js"
           }
         }
       ]

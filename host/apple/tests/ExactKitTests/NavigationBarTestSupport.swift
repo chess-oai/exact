@@ -44,6 +44,25 @@ extension NavigationBarIOSTests {
         return session
     }
 
+    /// The route a press pushed, once UIKit's stack holds `count` routes. The host holds a push until the runtime has
+    /// answered its lifted header's cover (`NavigationHost.liftHeld`), and that answer can come turns after the press
+    /// when the owner has work in flight.
+    func pushed(_ nav: UINavigationController, _ count: Int, _ screen: String) throws -> RouteController {
+        settle("\(screen) to be pushed") { nav.viewControllers.count == count }
+        // `settle` also returns on a keyboard-service drop or its hang guard, with the screen beneath still on top.
+        return try XCTUnwrap(nav.viewControllers.count == count ? nav.topViewController as? RouteController : nil, "\(screen) is not on UIKit's stack")
+    }
+
+    /// For a lookup that found nothing: the routes on UIKit's stack and the nodes above each `testId` view, by id.
+    func mounted(_ testId: String, _ session: ExactSession, _ nav: UINavigationController) -> String {
+        let routes = nav.viewControllers.map { ($0 as? RouteController).map { "\($0.node.id)" } ?? "\(type(of: $0))" }
+        let views = session.presenter.views.values.filter { $0.props["testId"] == testId }.map { view in
+            sequence(first: view as UIView, next: \.superview).compactMap { ($0 as? NodeView)?.id.description }.joined(separator: " in ")
+                + (view.window == nil ? ", outside the window" : "")
+        }
+        return "UIKit's stack holds routes \(routes); \(testId) is \(views)"
+    }
+
     func node(_ session: ExactSession, _ testId: String) throws -> NodeView {
         try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == testId }, "no \(testId)")
     }

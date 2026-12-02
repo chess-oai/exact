@@ -17,6 +17,9 @@ final class KeptMenu {
     private(set) var incarnation: UInt64 = 0
     var keeps = false
     var shape: [String] = []
+    #if DEBUG
+    package var syncCount = 0
+    #endif
     func start(_ pop: NodeView, opener: NodeView?) {
         popover = pop; self.opener = opener; incarnation = pop.incarnation
         keeps = false; shape = []
@@ -24,6 +27,21 @@ final class KeptMenu {
 }
 
 extension MenuHost {
+    /// Whether active or pending menu/dialog/context-menu state requires `sync()`
+    /// even on a list row-fill batch that touches no menu nodes (expo/exact#2895).
+    var needsBatchSync: Bool {
+        guard let presenter else { return false }
+        let surface = presenter.modals.coordinateView ?? presenter.documentHost
+        if touchObserver?.view !== surface || confirmation != nil || !pendingConfirmations.isEmpty || !agentOpen.isEmpty
+            || kept.keeps || presenter.dialogs.top != nil || presenter.dialogs.inTransition || !presenter.dialogs.presented.isEmpty {
+            return true
+        }
+        #if os(iOS)
+        if barMenu != nil || context.needsBatchSync { return true }
+        #endif
+        return false
+    }
+
     /// The identifier of the top of every menu Exact gives UIKit, so an
     /// update leaves a menu UIKit made itself (a bar's Back history) alone.
     static let menuIdentifier = UIMenu.Identifier("exact.menu")

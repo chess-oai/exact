@@ -549,5 +549,100 @@ final class ListRowsIOSTests: XCTestCase {
         p.apply(batch)
         XCTAssertEqual(p.navigationHost.syncCalls, syncsBefore, "row button update must not trigger navigation sync")
     }
+
+    /// A list row-fill batch on a page with dialogs and a segmented control
+    /// skips `menus.sync()` and `segments.sync()` when the rows hold no menu,
+    /// dialog, invoker, context menu or link; introducing or modifying any of
+    /// those, or having an active presentation open, runs `menus.sync()`.
+    func testRowFillSkipsMenusAndSegmentsUnlessRowOrPresentationTouchesMenus() {
+        let p = Presenter()
+        let segHost = p.segments as? SegmentHost
+        p.apply(wireBatch([
+            ["op": "collections", "items": [snapshot(1, revision: 1)]],
+            ["op": "create", "id": 30, "kind": "view"],
+            // Page dialogs + invoker + segmented control outside the list
+            ["op": "create", "id": 40, "kind": "button", "props": ["commandfor": "dlg-1", "command": "show-modal"]],
+            ["op": "create", "id": 41, "kind": "view", "props": ["semanticTag": "dialog", "id": "dlg-1"]],
+            ["op": "create", "id": 50, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 51, "kind": "button", "props": ["accessibilityRole": "tab"], "handlers": ["press"]],
+            ["op": "create", "id": 52, "kind": "button", "props": ["accessibilityRole": "tab"], "handlers": ["press"]],
+            ["op": "children", "id": 50, "ids": [51, 52]],
+            // Virtualized list with a plain row
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 10, "kind": "view"],
+            ["op": "create", "id": 11, "kind": "text", "props": ["text": "Row 0"]],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [10]],
+            ["op": "children", "id": 30, "ids": [40, 41, 50, 1]],
+            ["op": "roots", "ids": [30]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+        ]))
+
+        // 1. Plain row-fill batch skips both `menus.sync()` and `segments.sync()`.
+        let menusBefore = p.menus.kept.syncCount
+        let segmentsBefore = segHost?.syncCount ?? 0
+        p.apply(wireBatch([
+            ["op": "create", "id": 20, "kind": "view"],
+            ["op": "create", "id": 21, "kind": "text", "props": ["text": "Row 1"]],
+            ["op": "children", "id": 20, "ids": [21]],
+            ["op": "children", "id": 1, "ids": [10, 20]],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 50.0, "w": 300.0, "h": 50.0],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, menusBefore, "plain row fill skips MenuHost.sync")
+        XCTAssertEqual(segHost?.syncCount ?? 0, segmentsBefore, "plain row fill skips SegmentHost.sync")
+
+        // 2. Adding a row carrying a `contextPopover` runs `menus.sync()`, and a
+        //    subsequent update in that list still runs `menus.sync()` until the node leaves.
+        p.apply(wireBatch([
+            ["op": "create", "id": 22, "kind": "view", "props": ["contextPopover": "ctx-1"]],
+            ["op": "children", "id": 1, "ids": [10, 20, 22]],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, menusBefore + 1, "new contextPopover row triggers MenuHost.sync")
+        XCTAssertEqual(segHost?.syncCount ?? 0, segmentsBefore, "segments still skipped on row fill")
+
+        p.apply(wireBatch([
+            ["op": "props", "id": 11, "props": ["text": "Row 0 edited"]],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, menusBefore + 2, "list holding a menu node keeps running MenuHost.sync")
+
+        // Removing the contextPopover row restores the fast path on the following batch.
+        p.apply(wireBatch([
+            ["op": "children", "id": 1, "ids": [10, 20]],
+            ["op": "destroy", "id": 22],
+        ]))
+        let afterRemove = p.menus.kept.syncCount
+        p.apply(wireBatch([
+            ["op": "props", "id": 11, "props": ["text": "Row 0 clean again"]],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, afterRemove, "removing row menu node restores skip")
+
+        // 3. A row carrying a `commandfor` invoker or shadowing an invoked dialog id runs `menus.sync()`.
+        p.apply(wireBatch([
+            ["op": "create", "id": 23, "kind": "button", "props": ["commandfor": "dlg-1", "command": "show-modal"]],
+            ["op": "children", "id": 1, "ids": [10, 20, 23]],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, afterRemove + 1, "row invoker triggers MenuHost.sync")
+        p.apply(wireBatch([
+            ["op": "children", "id": 1, "ids": [10, 20]],
+            ["op": "destroy", "id": 23],
+        ]))
+
+        // 4. An active kept menu keeps `menus.sync()` running during row fills.
+        let beforeActive = p.menus.kept.syncCount
+        p.menus.kept.keeps = true
+        p.apply(wireBatch([
+            ["op": "props", "id": 11, "props": ["text": "Row 0 while menu open"]],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, beforeActive + 1, "active kept menu forces MenuHost.sync")
+        p.menus.kept.keeps = false
+
+        // 5. A row paragraph with an inline link triggers `menus.sync()`.
+        let beforeLink = p.menus.kept.syncCount
+        p.apply(wireBatch([
+            ["op": "paragraph", "id": 11, "runs": [["id": 90, "parent": 11, "paint": true,
+              "props": ["text": "Expo", "href": "https://expo.dev"], "style": [:]]]],
+        ]))
+        XCTAssertEqual(p.menus.kept.syncCount, beforeLink + 1, "inline link in row triggers MenuHost.sync")
+    }
 }
 #endif

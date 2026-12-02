@@ -29,7 +29,7 @@ package final class MenuHost {
     /// confirmation): `invoke` still runs a command that closes.
     var presentationOwner: NodeView?
     /// Alerts wait in request order until the visible confirmation has left.
-    private struct PendingConfirmation {
+    struct PendingConfirmation {
         let popover: NodeView, source: NodeView?, modal: Bool
         let incarnation: UInt64, sourceIncarnation: UInt64?
         var fields: [PromptField.Snapshot] = []
@@ -39,7 +39,7 @@ package final class MenuHost {
         }
         func matches(_ node: NodeView) -> Bool { popover === node && incarnation == node.incarnation }
     }
-    private var pendingConfirmations: [PendingConfirmation] = []
+    var pendingConfirmations: [PendingConfirmation] = []
     private var waitingShows = 0 // `showModal`'s retries behind a leaving menu or sheet: in flight for `clock settle`
     /// Under the agent, the popovers open in their painted presentation
     /// (LLP 1021 D4), by `id`: each in the top layer while open, as macOS's
@@ -171,6 +171,9 @@ package final class MenuHost {
     /// they are ranked (a positioned chip), and yields only to one that is
     /// interactive itself (`InvokerButton`).
     func sync() {
+        #if DEBUG
+        kept.syncCount += 1
+        #endif
         // Paint ordinary menus for the agent; confirmations use UIKit with either input carrier (LLP 1021 D4).
         guard let presenter else { return }
         for pop in presenter.carrying("popover") where pop.props["accessibilityRole"] == "menu" {

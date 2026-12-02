@@ -18,11 +18,16 @@ package final class ListRowDependencies {
     let invoked: Set<String>
     let read: Set<UInt32>
     let targets: Set<UInt32>
+    let menuNodes: Set<UInt32>
+    let allInvoked: Set<String>
     var lists: [ObjectIdentifier: Bool] = [:]
+    var listHasMenus: [ObjectIdentifier: Bool] = [:]
     var rows: [UInt32: Bool] = [:]
     var rowOwners: [UInt32: UInt32] = [:]
     let scrollers: Set<UInt32>
     let nestedScrollers: Bool
+
+    static let menuChromeKeys = ["popover", "popovertarget", "commandfor", "tag:dialog", "role:menu", "contextPopover", "href"]
 
     init(_ presenter: Presenter, scrolls: Set<String>) {
         #if DEBUG
@@ -42,6 +47,15 @@ package final class ListRowDependencies {
             let route = sequence(first: header.superview, next: { $0?.superview }).lazy.compactMap { $0 as? NodeView }.first
             if route?.props["navigationKey"] != nil { gather(header) }
         }
+        var allInvoked = invoked
+        for key in ["commandfor", "popovertarget"] {
+            for id in chrome.ids(key) {
+                if let name = views[id]?.props[key], !name.isEmpty { allInvoked.insert(name) }
+            }
+        }
+        var menuNodes = Self.menuChromeKeys.reduce(into: Set<UInt32>()) { $0.formUnion(chrome.ids($1)) }
+        for name in allInvoked { menuNodes.formUnion(chrome.named[name] ?? []) }
+        for v in presenter.textViews.values where v.hasInlineContextPopover || v.hasInlineLink { menuNodes.insert(v.id) }
         // What the projection reads by name or role, wherever it is: tab
         // lists (their tint comes from their ancestors), the Back control,
         // each route's named content scroller, the routes themselves.
@@ -51,6 +65,7 @@ package final class ListRowDependencies {
         read.formUnion(navigation.routeSurfaces.keys)
         self.back = back; self.scrolls = scrolls; self.invoked = invoked
         self.read = read; self.targets = targets
+        self.menuNodes = menuNodes; self.allInvoked = allInvoked
         scrollers = presenter.scrollers
         nestedScrollers = presenter.scrollers.contains { id in
             guard let node = views[id] else { return false }
@@ -58,6 +73,17 @@ package final class ListRowDependencies {
                 owner != id && views[owner].map { node.isDescendant(of: $0) } == true
             }
         }
+    }
+
+    func listContainsMenus(_ list: NodeView, views: [UInt32: NodeView]) -> Bool {
+        let key = ObjectIdentifier(list)
+        if let known = listHasMenus[key] { return known }
+        let found = menuNodes.contains { id in
+            guard let view = views[id] else { return false }
+            return view === list || view.isDescendant(of: list)
+        }
+        listHasMenus[key] = found
+        return found
     }
 }
 
@@ -239,6 +265,34 @@ extension Presenter {
             guard reads.keys.allSatisfy({ !targets.contains($0) && inRows($0) }) else { return false }
         }
         return batch.ops.allSatisfy(accepts)
+    }
+
+    /// Whether a `rowsOnly` batch touches or introduces any menu, popover,
+    /// dialog, invoker, context menu or link target (expo/exact#2895).
+    func rowBatchTouchesMenus(_ batch: Batch, dependencies: ListRowDependencies?) -> Bool {
+        guard let dependencies else { return true }
+        let menuNodes = dependencies.menuNodes, allInvoked = dependencies.allInvoked
+        for op in batch.ops {
+            if menuNodes.contains(op.id) { return true }
+            if let owner = dependencies.rowOwners[op.id], let list = views[owner],
+               dependencies.listContainsMenus(list, views: views) { return true }
+            if let view = views[op.id], view.kind == "list" || view.kind == "scroll",
+               dependencies.listContainsMenus(view, views: views) { return true }
+            if op.op == .create || op.op == .props {
+                let p = op.props
+                if p["popover"] != nil || p["popovertarget"] != nil || p["commandfor"] != nil
+                    || p["contextPopover"] != nil || p["href"] != nil
+                    || p["semanticTag"] == "dialog" || p["accessibilityRole"] == "menu"
+                    || p["id"].map(allInvoked.contains) == true { return true }
+            } else if op.op == .paragraph {
+                if op.runs.contains(where: {
+                    $0.props["contextPopover"]?.isEmpty == false
+                        || $0.props["href"].map(NodeView.hasLinkMenu) == true
+                        || $0.props["id"].map(allInvoked.contains) == true
+                }) { return true }
+            }
+        }
+        return false
     }
 }
 #endif

@@ -93,6 +93,32 @@ record extractor writes `description` from the page's `<meta name="description">
 `mainSection`, and a lower `weight.pageRank` for the Pitfalls pages. With nothing typed, the dialog
 lists the pages that `searchSuggestions` in `constants/navigation.ts` names.
 
+## Analytics
+
+The docs report to the GA4 property "https://exact.expo.dev - GA4" (Measurement ID `G-L6GVXZ5W6J`)
+with the events docs.expo.dev sends, and without cookies, so they show no consent banner.
+`assets/analytics.js`, which `host.web.head` in `app.json` loads on every page, posts each event to
+`/_event` with `sendBeacon`. It stores nothing on the device and loads nothing from Google.
+`worker/analytics.ts` forwards the event to GA4's Measurement Protocol after checking it against its
+list of events and parameters. It names the visitor by an HMAC, keyed by the API secret, of the day,
+the IP address and the User-Agent, so a visitor counts once a day and cannot be followed across days.
+It sends the country, region and city Cloudflare gives the request, never the address. A referrer
+loses its query.
+
+- The worker forwards only on `exact.expo.dev` and only when the Pages project has the secret
+  `GA4_API_SECRET` (GA4: Admin, Data streams, Measurement Protocol API secrets). A local build and a
+  pull request's preview send nothing, and neither does a browser that sends Global Privacy Control
+  or Do Not Track.
+- The script sends a `page_view` when a page loads, and again once the title changes after a route
+  changes the path or the query. A session lasts as long as the page is open.
+- The vote buttons (`helpful-yes`, `helpful-no`) send `page_vote_up` and `page_vote_down`.
+- On the home page, a click sends `home_click` (section, link text, link URL), and a section that
+  scrolls into view sends `home_section_view`. The section is the nearest `data-home-section`, a
+  word that `app.json` declares under `data`.
+- A new event or parameter goes in both files: the worker drops what its list does not name.
+  `tests/browser.test.mjs` answers `https://exact.expo.dev` from the local build and records what the
+  page posts, and `tests/worker.test.ts` covers what the worker forwards.
+
 ## WebMCP tools
 
 `app.contract` declares six tools for a browser's agent, and `intents.tools` in `app.json` holds

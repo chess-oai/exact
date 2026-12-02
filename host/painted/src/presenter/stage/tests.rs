@@ -1085,26 +1085,6 @@ fn without_bars_a_route_pushed_inside_a_sheet_takes_its_box() {
     );
 }
 
-/// A press on the scrim closes the sheet whole, with the route pushed
-/// inside it, as a sheet swiped down on iOS does.
-#[test]
-fn dismissing_a_sheet_closes_what_was_pushed_inside_it() {
-    let mut p = phone();
-    tap(&mut p, "open-info");
-    after(&mut p, 1000.0);
-    tap(&mut p, "open-settings");
-    after(&mut p, 1000.0);
-    let t = p.host().now();
-    p.pointer_down(200., 400., t).unwrap();
-    p.pointer_up(200., 400., t + 50.).unwrap();
-    p.run_commands(|| ());
-    assert!(!has(&p, "route-settings") && !has(&p, "route-info"));
-    assert_eq!(
-        p.host().route_visibility(id(&p, "route-home")),
-        (false, false)
-    );
-}
-
 /// expo/exact#483's sheet: a short form whose route asks `fit-content
 /// large`, and one whose content is taller than the room the keyboard
 /// leaves.

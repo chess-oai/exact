@@ -117,6 +117,9 @@ private struct TabBarFace: Equatable {
 final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate, SegmentHosting {
     unowned let presenter: Presenter
     private var controls: [UInt32: ExactSegmentedControl] = [:]
+    #if DEBUG
+    package var syncCount = 0
+    #endif
     /// The segmented control a tablist or radio group projects to, if any:
     /// a hatched node's platform object (LLP 1075.003.000 §3.2).
     func control(of id: UInt32) -> UISegmentedControl? { controls[id] }
@@ -453,6 +456,9 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
     }
 
     func sync() {
+        #if DEBUG
+        syncCount += 1
+        #endif
         // @ref LLP 1039 D6 — only explicit vertical tablists opt out; ignore invalid ARIA values.
         // A tablist whose place a tab container's bar takes is the container's
         // (LLP 1075.003 §3.7): it is hidden, and projects nothing of its own.

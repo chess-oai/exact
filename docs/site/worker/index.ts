@@ -1,11 +1,12 @@
 import { site } from '../constants/site.ts';
+import { type AnalyticsEnv, collect, EVENT_PATH } from './analytics.ts';
 
 // The Pages worker (dist.pages/_worker.js, which tools/pages.ts bundles from this file with the build's page
 // paths). It serves a page's Markdown when requested, as `bun exact.mjs serve` does, and also offers it at
-// the page's own path to a chat fetcher. A missing page can return 404.md or a JSON 404. _routes.json keeps
-// the site's other files away from the worker.
+// the page's own path to a chat fetcher. A missing page can return 404.md or a JSON 404. It forwards the
+// events assets/analytics.js posts (analytics.ts). _routes.json keeps the site's other files away from it.
 
-export type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
+export type Env = AnalyticsEnv & { ASSETS: { fetch(request: Request): Promise<Response> } };
 
 const HOST = site.origin && new URL(site.origin).host;
 const MARKDOWN = 'text/markdown; charset=utf-8';
@@ -123,9 +124,9 @@ async function answer(request: Request, env: Env, url: URL, paths: ReadonlySet<s
 export default function createWorker(pagePaths: readonly string[]) {
   const paths = new Set(pagePaths);
   return {
-    async fetch(request: Request, env: Env): Promise<Response> {
+    async fetch(request: Request, env: Env, ctx?: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
       const url = new URL(request.url);
-      const response = await answer(request, env, url, paths);
+      const response = url.pathname === EVENT_PATH ? await collect(request, env, url, HOST, ctx) : await answer(request, env, url, paths);
       // Preview deployments and the project's pages.dev address stay out of search indexes.
       return url.host === HOST ? response : withHeaders(response, response.status, { 'X-Robots-Tag': 'noindex' });
     },

@@ -78,7 +78,7 @@ component Home
     copyBlock: action
   view
     column testId="home-page"
-      column align-items="center" text-align="center" padding="clamp(16px, 6vw, 56px) 0 8px"
+      column align-items="center" text-align="center" padding="clamp(16px, 6vw, 56px) 0 8px" data-home-section="hero"
         image "symbol:icon.exactmark" aria-hidden=true width="5.125rem" height="3rem" margin-bottom=24 color="var(--color-text-default)"
         h1 font-size="var(--text-4xl)" font-weight=600 letter-spacing="-2px" line-height=1.1 color="var(--color-text-default)"
           text page.title
@@ -92,20 +92,20 @@ component Home
           text "Teach your agent how to use Exact:" font-family="var(--font-mono)" font-size="var(--text-xs)" line-height=1.25 color="var(--color-text-secondary)"
           text nav.startLabel font-family="var(--font-mono)" font-size="var(--text-xs)" line-height=1.25 color="var(--color-text-default)" white-space="nowrap"
           CopyButton(id="start-prompt", source=nav.startPrompt, copiedId=copiedId, copyBlock=copyBlock)
-      column margin-top=72
+      column margin-top=72 data-home-section="set-up-exact"
         h2 class=SectionTitle
           text "Set up Exact"
         text "Give this prompt to your coding agent. It installs the toolchain, makes an app and starts its dev loop." margin-top=4 font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-secondary)"
         for b in page.blocks.filter(x => x.lang == "prompt") key=b.id
           view margin-top=24
             Setup(id=b.id, prompt=b.text, copiedId=copiedId, copyBlock=copyBlock)
-      column margin-top=64
+      column margin-top=64 data-home-section="explore-the-docs"
         h2 class=SectionTitle
           text "Explore the docs"
         view class=Grid
           for g in nav.groups.filter(x => x.card.href != "") key=g.id
             Card(item=g.card, icon=(g.title == "Learn" ? "symbol:book" : g.title == "Recipes" ? "symbol:layers" : "symbol:home"))
-        column margin-top=64 testId="for-agents"
+        column margin-top=64 data-home-section="for-ai-agents" testId="for-agents"
           row flex-wrap="wrap" justify-content="space-between" align-items="baseline" gap=8
             h2 class=SectionTitle
               text "For AI agents"

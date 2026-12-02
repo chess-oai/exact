@@ -171,6 +171,9 @@ struct Sheet {
     /// last pushed inside it.
     modal: NodeKey,
     shown: NodeKey,
+    /// Its exit as it was when the person dismissed it, while that
+    /// dismissal's Backs pop its routes.
+    dismissed: Option<Closing>,
     /// Its resting heights, shortest first, the bar under its foot
     /// included; points.
     heights: Vec<f32>,
@@ -332,7 +335,10 @@ impl<D: DataSource> Presenter<D> {
     }
 
     fn sheet_top_now(&self, sheet: &Sheet) -> f32 {
-        let now = self.host.now();
+        self.sheet_top_at(sheet, self.host.now())
+    }
+
+    fn sheet_top_at(&self, sheet: &Sheet, now: f64) -> f32 {
         match &self.stage.gesture {
             Some(touch::Gesture::Drag {
                 modal, top, moving, ..
@@ -386,10 +392,10 @@ impl<D: DataSource> Presenter<D> {
         self.remember_pops(&keys, &kinds);
         self.sync_sources();
         self.stage.top = self.top_of(&stack, &kinds);
-        // Sheets that went slide out from where they were.
-        let (x, width) = self.sheet_span();
+        let width = self.sheet_span().1;
         let (h, status, foot) = self.sheet_room();
         let keyboard = self.window().is_some_and(|w| w.keyboard[2] > 0.0);
+        // Sheets that went slide out from where they were.
         let gone: Vec<Sheet> = {
             let (kept, gone): (Vec<Sheet>, Vec<Sheet>) = std::mem::take(&mut self.stage.sheets)
                 .into_iter()
@@ -397,26 +403,13 @@ impl<D: DataSource> Presenter<D> {
             self.stage.sheets = kept;
             gone
         };
-        for sheet in gone {
-            let from = self.sheet_top_now(&sheet);
-            let scale = (self.stage.preview.as_ref()).map_or(1.0, |p| p.sheet_scale(sheet.modal));
-            if !still && presents && self.brush.kept(sheet.shown) {
-                self.stage.closing.push(Closing {
-                    shown: sheet.shown,
-                    handle: sheet.handle,
-                    top_inset: sheet.top_inset,
-                    x,
-                    width,
-                    top: Glide::new(from, h, now, EXIT_MS, Curve::Accelerate),
-                    from,
-                    scale,
-                    scheme: sheet.scheme,
-                    // Its bar where the sheet's last picture is of the route it closes with
-                    bar: (sheet.bar)
-                        .filter(|(route, _)| *route == sheet.shown)
-                        .map(|(_, tape)| tape),
-                    corners: sheet.corners,
-                });
+        for mut sheet in gone {
+            // The exit its dismissal took where that route's drawing is kept, else its exit now
+            let dismissed = (sheet.dismissed.take()).filter(|exit| self.brush.kept(exit.shown));
+            let mut exit = dismissed.unwrap_or_else(|| self.sheet_exit(&sheet, now));
+            exit.top.start = now;
+            if !still && self.brush.kept(exit.shown) {
+                self.stage.closing.push(exit);
             }
             if matches!(&self.stage.gesture, Some(touch::Gesture::Drag { modal, .. }) if *modal == sheet.modal)
             {
@@ -559,6 +552,7 @@ impl<D: DataSource> Presenter<D> {
                     self.stage.sheets.push(Sheet {
                         modal: keys[i],
                         shown: keys[last],
+                        dismissed: None,
                         heights: found,
                         words,
                         at,

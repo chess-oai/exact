@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { prefersMarkdown as serverPrefersMarkdown } from '../../../scripts/origin.mjs';
 import { site as siteConfig } from '../constants/site.ts';
+import { collect, visitor } from '../worker/analytics.ts';
 import createWorker, { prefersMarkdown } from '../worker/index.ts';
 
 const HTML = { 'Content-Type': 'text/html; charset=utf-8' };
@@ -226,4 +227,65 @@ test('only the site origin is indexed', async () => {
   const { site } = await import('../constants/site.ts');
   expect((await get('/start', {}, 'https://pr-12.exact-docs.pages.dev')).robots).toBe('noindex');
   if (site.origin) expect((await get('/start', {}, site.origin)).robots).toBeNull();
+});
+
+const HOST = 'exact.expo.dev';
+const UA = 'Mozilla/5.0 (Macintosh) Safari/605.1.15';
+function posted(event: unknown, { host = HOST, method = 'POST', agent = UA }: { host?: string; method?: string; agent?: string } = {}) {
+  const request = new Request(`https://${host}/_event`, { method, headers: { 'User-Agent': agent, 'CF-Connecting-IP': '203.0.113.7' }, body: method === 'POST' ? JSON.stringify(event) : undefined });
+  Object.defineProperty(request, 'cf', { value: { country: 'NL', regionCode: 'NH', city: 'Amsterdam' } });
+  return request;
+}
+const view = { name: 'page_view', session: 42, params: { page_location: `https://${HOST}/start`, page_title: 'Start', page_referrer: 'https://www.google.com/search?q=private' } };
+
+async function forwarded(request: Request, env: { GA4_API_SECRET?: string } = { GA4_API_SECRET: 'secret' }) {
+  const sent: { url: string; body: any }[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init: RequestInit) => { sent.push({ url: String(url), body: JSON.parse(String(init.body)) }); return new Response(null, { status: 204 }); }) as typeof fetch;
+  try {
+    const response = await collect(request, env, new URL(request.url), HOST);
+    return { status: response.status, sent };
+  } finally { globalThis.fetch = real; }
+}
+
+test('an analytics event goes to GA4 with a daily visitor digest, its allowed parameters and a coarse location', async () => {
+  const { status, sent } = await forwarded(posted({ ...view, params: { ...view.params, email: 'a@example.com' } }));
+  expect(status).toBe(204);
+  expect(sent.length).toBe(1);
+  expect(sent[0].url).toBe('https://www.google-analytics.com/mp/collect?measurement_id=G-L6GVXZ5W6J&api_secret=secret');
+  expect(sent[0].body).toEqual({
+    client_id: expect.stringMatching(/^\d+\.\d+$/),
+    user_location: { country_id: 'NL', region_id: 'NL-NH', city: 'Amsterdam' },
+    events: [{ name: 'page_view', params: { session_id: 42, engagement_time_msec: 1, page_location: `https://${HOST}/start`, page_title: 'Start', page_referrer: 'https://www.google.com/search' } }],
+  });
+  expect(JSON.stringify(sent[0].body)).not.toContain('203.0.113.7');
+});
+
+test('the visitor digest changes with the day, the address, the browser and the secret', async () => {
+  const id = (secret: string, day: string, address: string, agent: string) => visitor(secret, day, address, agent);
+  const base = await id('secret', '2026-12-02', '203.0.113.7', UA);
+  expect(await id('secret', '2026-12-02', '203.0.113.7', UA)).toBe(base);
+  for (const other of [id('secret', '2026-12-03', '203.0.113.7', UA), id('secret', '2026-12-02', '203.0.113.8', UA), id('secret', '2026-12-02', '203.0.113.7', 'Mozilla/5.0 Firefox'), id('other', '2026-12-02', '203.0.113.7', UA)]) {
+    expect(await other).not.toBe(base);
+  }
+});
+
+test('analytics forwards nothing without the secret, from another host, from automation, or for an event the site does not send', async () => {
+  const cases: [string, Request, { GA4_API_SECRET?: string }?][] = [
+    ['no secret', posted(view), {}],
+    ['a preview host', posted(view, { host: 'pr-1.exact-docs.pages.dev' })],
+    ['headless Chrome', posted(view, { agent: 'Mozilla/5.0 HeadlessChrome/131.0' })],
+    ['an unknown event', posted({ ...view, name: 'purchase' })],
+    ['no session', posted({ ...view, session: undefined })],
+    ['another page host', posted({ ...view, params: { ...view.params, page_location: 'https://example.com/start' } })],
+    ['no page', posted({ ...view, params: { page_title: 'Start' } })],
+    ['not JSON', new Request(`https://${HOST}/_event`, { method: 'POST', headers: { 'User-Agent': UA }, body: '{' })],
+  ];
+  for (const [label, request, env] of cases) expect([label, await forwarded(request, env)]).toEqual([label, { status: 204, sent: [] }]);
+  expect((await forwarded(posted(view, { method: 'GET' }))).status).toBe(405);
+});
+
+test('the worker answers the event path itself', async () => {
+  const response = await worker.fetch(new Request('https://docs.example.com/_event', { method: 'POST', body: JSON.stringify(view) }), env);
+  expect([response.status, response.headers.get('Cache-Control')]).toEqual([204, 'no-store']);
 });

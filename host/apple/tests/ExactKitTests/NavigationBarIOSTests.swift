@@ -67,7 +67,7 @@ final class NavigationBarIOSTests: XCTestCase {
     /// Waits for `done`, re-checked each run-loop turn (each notification and layout lands in one); a firing guard
     /// names the step it was waiting on. A keyboard-service drop ends the wait (its attempt is retried).
     /// `cleanup`: a wait between attempts, which a drop doesn't end.
-    private func settle(_ step: String, cleanup: Bool = false, state: () -> String = { "" }, _ done: () -> Bool) {
+    func settle(_ step: String, cleanup: Bool = false, state: () -> String = { "" }, _ done: () -> Bool) {
         let aborts = { !cleanup && self.serviceDropped }
         let deadline = Date().addingTimeInterval(Self.hangGuard)
         while !done(), !aborts(), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
@@ -305,8 +305,8 @@ final class NavigationBarIOSTests: XCTestCase {
         let opener = try node(session, "open-focused-plain").id
         let firstShown = awaiting(UIResponder.keyboardDidShowNotification)
         p.press(opener)
-        let returning = try XCTUnwrap(nav.topViewController as? RouteController)
-        let target = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: returning.node) })
+        let returning = try pushed(nav, 2, "the first screen")
+        let target = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: returning.node) }, mounted("plain-first", session, nav))
         let destination = try XCTUnwrap(target.field)
         finished(nav, "the push to the first screen to end")
         settle("the first screen's editor to take focus", state: {
@@ -321,8 +321,8 @@ final class NavigationBarIOSTests: XCTestCase {
         let full = returning.view.bounds.size
         let sourceShown = awaiting(UIResponder.keyboardDidShowNotification)
         p.press(try node(session, "plain-push").id)
-        let source = try XCTUnwrap(nav.topViewController as? RouteController)
-        let outgoingNode = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: source.node) })
+        let source = try pushed(nav, 3, "the second screen")
+        let outgoingNode = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: source.node) }, mounted("plain-first", session, nav))
         let outgoing = try XCTUnwrap(outgoingNode.field)
         finished(nav, "the push to the second screen to end")
         settle("the second screen to finish appearing") { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }

@@ -101,6 +101,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         }
     }
     private(set) var open: Open?
+    var needsBatchSync: Bool { open != nil || parkedViews.anyObject != nil || projected.values.contains { $0.view == nil } }
     /// The menu that set focus aside, until dismissal finishes or its interaction comes off
     private var focusOwner: (configuration: NSObject, interaction: UIInteraction)?
     /// Each presentation's lift, by its configuration, until the presentation ends (`willEndFor`): an authored close

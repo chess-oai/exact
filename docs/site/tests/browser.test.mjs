@@ -706,3 +706,91 @@ for (const path of ['/', '/recipes/website', '/learn/website-recipe', '/_compone
     expect(textLinks).toEqual([]);
   }));
 }
+
+const PRODUCTION = 'https://exact.expo.dev';
+const FETCH_ATTEMPTS = 5;
+
+// Answers https://exact.expo.dev from the local build, so the script's host check runs as in production, and
+// records each event the page posts and each request that leaves the two hosts.
+async function withProduction(page) {
+  const seen = { events: [], elsewhere: [] };
+  page.on('request', request => {
+    const { origin: from } = new URL(request.url());
+    if (from !== PRODUCTION && from !== origin && !request.url().startsWith('data:')) seen.elsewhere.push(request.url());
+  });
+  await page.route(`${PRODUCTION}/**`, async route => {
+    const { pathname, search } = new URL(route.request().url());
+    for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++) {
+      try {
+        return await route.fulfill({ response: await route.fetch({ url: origin + pathname + search }) });
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 20 * attempt));
+      }
+    }
+    await route.abort().catch(() => {});
+  });
+  // Registered last, so it answers the event path before the route above.
+  await page.route(`${PRODUCTION}/_event`, route => {
+    seen.events.push(JSON.parse(route.request().postData()));
+    return route.fulfill({ status: 204 });
+  });
+  return seen;
+}
+
+async function visitProduction(page, path) {
+  await page.goto(PRODUCTION + path);
+  await page.waitForSelector('#exact-root[data-boot-ms]');
+}
+
+const named = (seen, name) => seen.events.filter(e => e.name === name).map(e => e.params);
+
+// The events arrive in this process as the page posts them.
+async function until(check) {
+  for (const end = Date.now() + 10000; !check();) {
+    if (Date.now() > end) throw new Error(`timed out: ${check}`);
+    await new Promise(done => setTimeout(done, 25));
+  }
+}
+
+test('analytics posts page views, home page clicks and section views, and page votes to exact.expo.dev itself', () => withPage({}, async page => {
+  const seen = await withProduction(page);
+  await visitProduction(page, '/');
+  await until(() => named(seen, 'page_view').length === 1);
+  await page.getByTestId('for-agents').scrollIntoViewIfNeeded();
+  await until(() => named(seen, 'home_section_view').some(p => p.section === 'for-ai-agents'));
+  await page.getByTestId('card-startHere').click();
+  await page.waitForURL(/\/start$/);
+  await until(() => named(seen, 'page_view').length === 2);
+  await page.getByTestId('helpful-yes').click();
+  await until(() => named(seen, 'page_vote_up').length === 1);
+
+  const [home, start] = named(seen, 'page_view');
+  expect(home).toMatchObject({ page_location: `${PRODUCTION}/`, page_referrer: '' });
+  expect(start).toEqual({ page_location: `${PRODUCTION}/start`, page_title: expect.stringMatching(/^Start here/) });
+  expect(named(seen, 'home_click')[0]).toEqual({ page_location: `${PRODUCTION}/`, page_title: expect.any(String), section: 'explore-the-docs', link_text: expect.stringContaining('Start here'), link_url: `${PRODUCTION}/start` });
+  expect(named(seen, 'page_vote_up')).toEqual([{ page_location: `${PRODUCTION}/start`, page_title: start.page_title, event_category: 'Page vote', value: '/start' }]);
+  // One session for the page's life, no cookie, and no request to another host.
+  expect(new Set(seen.events.map(e => e.session)).size).toBe(1);
+  expect(seen.elsewhere).toEqual([]);
+  expect(await page.context().cookies()).toEqual([]);
+}));
+
+test('analytics posts nothing away from exact.expo.dev, or under Global Privacy Control', async () => {
+  for (const [label, open] of [
+    ['a local build', page => visit(page, '/start')],
+    ['Global Privacy Control', async page => {
+      await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'globalPrivacyControl', { get: () => true }));
+      await visitProduction(page, '/start');
+    }],
+  ]) {
+    await withPage({}, async page => {
+      const seen = await withProduction(page);
+      const posts = [];
+      page.on('request', request => { if (request.method() === 'POST') posts.push(request.url()); });
+      await open(page);
+      await page.getByTestId('helpful-no').click();
+      await page.waitForFunction(() => document.querySelector('script[src="/assets/analytics.js"]'));
+      expect({ label, events: seen.events, posts }).toEqual({ label, events: [], posts: [] });
+    });
+  }
+});
