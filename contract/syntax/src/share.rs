@@ -65,8 +65,8 @@ fn strict_calls(e: &Expr, is_fn: &dyn Fn(&str) -> bool, out: &mut Vec<Expr>) {
             strict_calls(a, is_fn, out);
             strict_calls(b, is_fn, out);
         }
-        Expr::Member(x, _, _)
-        | Expr::NamedArg(_, x, _)
+        Expr::Member(x, _, _) => strict_calls(x, is_fn, out),
+        Expr::NamedArg(_, x, _)
         | Expr::Typed(x, _, _)
         | Expr::Some(x, _)
         | Expr::Unary(_, x, _) => strict_calls(x, is_fn, out),

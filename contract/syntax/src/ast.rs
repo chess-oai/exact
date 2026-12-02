@@ -6,6 +6,7 @@ pub use crate::test_steps::{
 };
 use crate::Span;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 /// Identifier ranges that are distinct from their AST construct's diagnostic span.
 /// Compiler tooling consumes these; they never enter an executable plan.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1243,8 +1244,9 @@ pub enum Expr {
     Some(Box<Expr>, Span),
     /// A name.
     Ident(String, Span),
-    /// `expr.field`.
-    Member(Box<Expr>, String, Span),
+    /// `expr.field`. Inlining a prop can put an entire record here.
+    /// Share the receiver across copies until a rewrite changes it.
+    Member(Arc<Expr>, String, Span),
     /// `name(args)`.
     Call(String, Vec<Expr>, Span),
     /// An authored named surface argument.

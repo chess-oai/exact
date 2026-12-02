@@ -12,6 +12,7 @@ use crate::LowerError;
 use contract_syntax::{Attr, BinOp, Expr, Node, Owner, Span, StyleDecl, TemplatePart, UnOp};
 use contract_types::Checked;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 struct Ancestor {
     target: usize,
@@ -374,8 +375,8 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
-            Expr::Member(e, _, _)
-            | Expr::Unary(_, e, _)
+            Expr::Member(e, _, _) => self.collect_dependencies(e, out),
+            Expr::Unary(_, e, _)
             | Expr::Some(e, _)
             | Expr::NamedArg(_, e, _)
             | Expr::Typed(e, _, _) => self.collect_dependencies(e, out),
@@ -523,7 +524,7 @@ fn read(value: &Expr, resolve: &impl Fn(&str) -> Option<Expr>) -> Option<Expr> {
         Expr::Some(value, _) => Expr::Some(Box::new(read(value, resolve)?), span),
         Expr::Typed(value, _, _) => return read(value, resolve),
         Expr::Member(base, field, _) => {
-            Expr::Member(Box::new(read(base, resolve)?), field.clone(), span)
+            Expr::Member(Arc::new(read(base, resolve)?), field.clone(), span)
         }
         Expr::Template(parts, _) => {
             let mut result = Vec::new();

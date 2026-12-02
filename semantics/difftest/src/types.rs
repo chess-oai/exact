@@ -223,7 +223,8 @@ fn walk_expr(e: &mut Expr, role: Role, f: &mut dyn FnMut(&mut Expr, Role) -> boo
         // A named argument's value is in its call's place (`gain=` of a
         // host command is still the command's signature).
         Expr::NamedArg(_, x, _) => walk_expr(x, role, f),
-        Expr::Some(x, _) | Expr::Member(x, _, _) | Expr::Unary(_, x, _) | Expr::Typed(x, _, _) => {
+        Expr::Member(x, _, _) => walk_expr(std::sync::Arc::make_mut(x), Role::Plain, f),
+        Expr::Some(x, _) | Expr::Unary(_, x, _) | Expr::Typed(x, _, _) => {
             walk_expr(x, Role::Plain, f)
         }
         Expr::Call(_, args, _) | Expr::List(args, _) => {

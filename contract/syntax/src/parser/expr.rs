@@ -3,6 +3,7 @@
 //! calls, `some`, inline `match`), with the depth each node is built at.
 
 use super::*;
+use std::sync::Arc;
 
 /// How deeply expressions may nest in the source (parentheses, prefix
 /// operators, arguments, branches), and how deep one expression's tree may
@@ -219,7 +220,7 @@ impl Parser {
                 self.methods.push((field.clone(), span, self.in_block));
                 Expr::Call(field, vec![e], span)
             } else {
-                Expr::Member(Box::new(e), field, span)
+                Expr::Member(Arc::new(e), field, span)
             };
         }
         Ok(e)

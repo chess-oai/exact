@@ -16,6 +16,7 @@ use super::{err, renamed_locals};
 use crate::ast::{BinOp, Binding, Component, Expr, Node, Stmt, TemplatePart};
 use crate::parser::SyntaxError;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Bounds expanded child-derive expressions to stay within parser-depth and
 /// linear-size budgets across downstream recursive passes.
@@ -558,7 +559,7 @@ fn try_map_children(
     Ok(match e {
         Expr::Some(x, s) => Expr::Some(Box::new(f(x)?), *s),
         Expr::Unary(op, x, s) => Expr::Unary(*op, Box::new(f(x)?), *s),
-        Expr::Member(x, field, s) => Expr::Member(Box::new(f(x)?), field.clone(), *s),
+        Expr::Member(x, field, s) => Expr::Member(Arc::new(f(x)?), field.clone(), *s),
         Expr::NamedArg(n, x, s) => Expr::NamedArg(n.clone(), Box::new(f(x)?), *s),
         Expr::Typed(x, t, s) => Expr::Typed(Box::new(f(x)?), t.clone(), *s),
         Expr::Binary(op, x, y, s) => {

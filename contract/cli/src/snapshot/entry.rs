@@ -8,7 +8,7 @@ use crate::{
 use contract_syntax::{Attr, Binding, Expr, File, Node, ShapeDecl, Span, TypeExpr};
 use exact_plan::Plan;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 /// A compiled entry and the manifest that supplies its placeholder and refresh.
 #[derive(Debug, Clone)]
@@ -585,7 +585,7 @@ pub(super) fn compile_file(
             .map(|p| Attr {
                 name: p.name.clone(),
                 value: Expr::Member(
-                    Box::new(Expr::Ident(slot_name.into(), span)),
+                    Arc::new(Expr::Ident(slot_name.into(), span)),
                     p.name.clone(),
                     span,
                 ),

@@ -18,6 +18,7 @@
 use super::{full_name, token_name, ParamToken, PREFIX};
 use crate::LowerError;
 use contract_syntax::{BinOp, Component, Expr, File, Node, Span, TemplatePart};
+use std::sync::Arc;
 
 /// Whether attribute `name` of an element tagged `tag` is a row a param may
 /// stand in.
@@ -310,8 +311,8 @@ fn walk(e: &mut Expr, value: bool, quoted: bool, f: &mut Visit<'_>) {
         }
         Expr::List(items, _) => items.iter_mut().for_each(|a| walk(a, false, quoted, f)),
         Expr::Call(_, args, _) => args.iter_mut().for_each(|a| walk(a, false, quoted, f)),
+        Expr::Member(x, _, _) => walk(Arc::make_mut(x), false, quoted, f),
         Expr::Some(x, _)
-        | Expr::Member(x, _, _)
         | Expr::NamedArg(_, x, _)
         | Expr::Typed(x, _, _)
         | Expr::Unary(_, x, _) => walk(x, false, quoted, f),

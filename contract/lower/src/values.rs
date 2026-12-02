@@ -224,9 +224,8 @@ fn scheme_colour(a: &Attr, rows: &[StyleId]) -> Result<(), LowerError> {
     fn reads_scheme(e: &Expr) -> bool {
         match e {
             Expr::Member(_, field, _) if field == "prefersColorScheme" => true,
-            Expr::Member(inner, _, _) | Expr::Unary(_, inner, _) | Expr::Some(inner, _) => {
-                reads_scheme(inner)
-            }
+            Expr::Member(inner, _, _) => reads_scheme(inner),
+            Expr::Unary(_, inner, _) | Expr::Some(inner, _) => reads_scheme(inner),
             Expr::Binary(_, l, r, _) => reads_scheme(l) || reads_scheme(r),
             Expr::Ternary(c, y, n, _) => reads_scheme(c) || reads_scheme(y) || reads_scheme(n),
             Expr::Call(_, args, _) => args.iter().any(reads_scheme),

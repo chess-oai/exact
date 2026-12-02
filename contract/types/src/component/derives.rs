@@ -187,8 +187,8 @@ fn untyped_literal_in(
         Expr::None(span) => Some(("none", "an `option<T>`", *span)),
         Expr::List(items, span) if items.is_empty() => Some(("[]", "a `T[]`", *span)),
         Expr::List(items, _) => items.iter().find_map(part),
+        Expr::Member(x, _, _) => part(x),
         Expr::Some(x, _)
-        | Expr::Member(x, _, _)
         | Expr::NamedArg(_, x, _)
         | Expr::Typed(x, _, _)
         | Expr::Unary(_, x, _) => part(x),

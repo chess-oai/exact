@@ -4,6 +4,7 @@ use contract_syntax::{Attr, Expr, Span};
 use contract_types::{Scope, Ty};
 use exact_kernel::PropId;
 use exact_plan::{asm::Asm, BindingsRow};
+use std::sync::Arc;
 
 pub(crate) fn may_continue(value: &Expr) -> bool {
     match value {
@@ -284,7 +285,7 @@ impl Lowerer<'_> {
                 })
             });
             let value = named
-                .unwrap_or_else(|| Expr::Member(Box::new(a.value.clone()), field.into(), a.span));
+                .unwrap_or_else(|| Expr::Member(Arc::new(a.value.clone()), field.into(), a.span));
             let (code, _) = self.typed_code(&value, scope, locals)?;
             bindings.push(crate::prop_row(prop, code, a.written));
         }

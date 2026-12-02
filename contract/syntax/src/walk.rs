@@ -5,6 +5,7 @@
 
 use crate::ast::{Attr, Expr, Node, TemplatePart};
 use crate::Span;
+use std::sync::Arc;
 
 /// The names a node or an expression binds over one list or operand under
 /// it: a `for`'s item and position over its body, a `match`'s `some(x)`
@@ -592,8 +593,8 @@ impl Expr {
             }
             Expr::Template(parts, _) => ([None, None, None], &[], parts),
             Expr::List(items, _) | Expr::Call(_, items, _) => ([None, None, None], items, &[]),
+            Expr::Member(a, _, _) => ([free(a), None, None], &[], &[]),
             Expr::Some(a, _)
-            | Expr::Member(a, _, _)
             | Expr::NamedArg(_, a, _)
             | Expr::Unary(_, a, _)
             | Expr::Typed(a, _, _) => ([free(a), None, None], &[], &[]),
@@ -659,8 +660,8 @@ impl Expr {
             }
             Expr::Template(parts, _) => ([None, None, None], &mut [], parts),
             Expr::List(items, _) | Expr::Call(_, items, _) => ([None, None, None], items, &mut []),
+            Expr::Member(a, _, _) => ([free(Arc::make_mut(a)), None, None], &mut [], &mut []),
             Expr::Some(a, _)
-            | Expr::Member(a, _, _)
             | Expr::NamedArg(_, a, _)
             | Expr::Unary(_, a, _)
             | Expr::Typed(a, _, _) => ([free(a), None, None], &mut [], &mut []),
