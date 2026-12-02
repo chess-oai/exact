@@ -1473,7 +1473,7 @@ mod tests {
         let label = Expr::Ident("label".into(), span);
         let none = Expr::None(span);
         let empty = Expr::Str(String::new(), span);
-        let unequal = |a, b| Expr::Binary(BinOp::Ne, Box::new(a), Box::new(b), span);
+        let unequal = |a: Expr, b: Expr| Expr::Binary(BinOp::Ne, a.into(), b.into(), span);
         assert_eq!(ruled_out(&unequal(label.clone(), empty)), [&label]);
         assert!(ruled_out(&unequal(label.clone(), none.clone())).is_empty());
         assert!(ruled_out(&unequal(none, label)).is_empty());

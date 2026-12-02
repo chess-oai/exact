@@ -272,8 +272,8 @@ impl VisitSpans for Expr {
                 visit(span);
             }
             Self::Binary(_, lhs, rhs, span) => {
-                lhs.visit_spans(visit);
-                rhs.visit_spans(visit);
+                Arc::make_mut(lhs).visit_spans(visit);
+                Arc::make_mut(rhs).visit_spans(visit);
                 visit(span);
             }
             Self::Ternary(cond, then, otherwise, span) => {

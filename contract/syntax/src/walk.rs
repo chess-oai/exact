@@ -665,7 +665,11 @@ impl Expr {
             | Expr::NamedArg(_, a, _)
             | Expr::Unary(_, a, _)
             | Expr::Typed(a, _, _) => ([free(a), None, None], &mut [], &mut []),
-            Expr::Binary(_, a, b, _) => ([free(a), free(b), None], &mut [], &mut []),
+            Expr::Binary(_, a, b, _) => (
+                [free(Arc::make_mut(a)), free(Arc::make_mut(b)), None],
+                &mut [],
+                &mut [],
+            ),
             Expr::Ternary(a, b, c, _) => ([free(a), free(b), free(c)], &mut [], &mut []),
             Expr::Match {
                 subject,

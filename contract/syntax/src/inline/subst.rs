@@ -240,12 +240,9 @@ pub(super) fn subst_expr<T: SubstitutionValue>(e: &Expr, s: &mut Subst<'_, T>) -
         }
         Expr::Some(x, span) => Expr::Some(Box::new(subst_expr(x, s)), *span),
         Expr::Unary(op, x, span) => Expr::Unary(*op, Box::new(subst_expr(x, s)), *span),
-        Expr::Binary(op, a, b, span) => Expr::Binary(
-            *op,
-            Box::new(subst_expr(a, s)),
-            Box::new(subst_expr(b, s)),
-            *span,
-        ),
+        Expr::Binary(op, a, b, span) => {
+            Expr::Binary(*op, subst_expr(a, s).into(), subst_expr(b, s).into(), *span)
+        }
         Expr::Ternary(a, b, c, span) => Expr::Ternary(
             Box::new(subst_expr(a, s)),
             Box::new(subst_expr(b, s)),

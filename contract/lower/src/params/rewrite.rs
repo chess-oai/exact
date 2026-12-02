@@ -306,8 +306,8 @@ fn walk(e: &mut Expr, value: bool, quoted: bool, f: &mut Visit<'_>) {
         }
         Expr::Binary(op, a, b, _) => {
             let joined = value && matches!(op, BinOp::Add);
-            walk(a, joined, quoted, f);
-            walk(b, joined, quoted, f);
+            walk(Arc::make_mut(a), joined, quoted, f);
+            walk(Arc::make_mut(b), joined, quoted, f);
         }
         Expr::List(items, _) => items.iter_mut().for_each(|a| walk(a, false, quoted, f)),
         Expr::Call(_, args, _) => args.iter_mut().for_each(|a| walk(a, false, quoted, f)),

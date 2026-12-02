@@ -255,15 +255,15 @@ fn expr(rng: &mut Rng, depth: u32) -> Expr {
         4 => Expr::None(s),
         5 => Expr::Binary(
             BinOp::Add,
-            Box::new(expr(rng, depth - 1)),
-            Box::new(expr(rng, depth - 1)),
+            expr(rng, depth - 1).into(),
+            expr(rng, depth - 1).into(),
             s,
         ),
         6 => Expr::Ternary(
             Box::new(Expr::Binary(
                 BinOp::Eq,
-                Box::new(expr(rng, depth - 1)),
-                Box::new(expr(rng, depth - 1)),
+                expr(rng, depth - 1).into(),
+                expr(rng, depth - 1).into(),
                 s,
             )),
             Box::new(expr(rng, depth - 1)),
@@ -537,12 +537,7 @@ fn prop_sharing_keeps_the_prop_as_its_value() {
     let prop = Expr::Ident("p".into(), span);
     let names = BTreeSet::from(["p".to_owned()]);
     assert_eq!(super::derives::share_props(&prop, &names), prop);
-    let sum = Expr::Binary(
-        BinOp::Add,
-        Box::new(prop.clone()),
-        Box::new(prop.clone()),
-        span,
-    );
+    let sum = Expr::Binary(BinOp::Add, prop.clone().into(), prop.clone().into(), span);
     let shared = super::derives::share_props(&sum, &names);
     let Expr::Let {
         name, value, body, ..
@@ -554,7 +549,7 @@ fn prop_sharing_keeps_the_prop_as_its_value() {
     let bound = Expr::Ident(name, span);
     assert_eq!(
         *body,
-        Expr::Binary(BinOp::Add, Box::new(bound.clone()), Box::new(bound), span)
+        Expr::Binary(BinOp::Add, bound.clone().into(), bound.into(), span)
     );
 }
 
@@ -615,7 +610,7 @@ fn a_statement_let_is_renamed_apart_from_a_replacement_for_the_rest_of_its_block
         expr,
         span: s,
     };
-    let add = |a: Expr, b: Expr| Expr::Binary(BinOp::Add, Box::new(a), Box::new(b), s);
+    let add = |a: Expr, b: Expr| Expr::Binary(BinOp::Add, a.into(), b.into(), s);
     // `x = b; if c { let a = 1; x = a + b }; x = a`, with `b` replaced by the
     // parent's `a`.
     let body = vec![

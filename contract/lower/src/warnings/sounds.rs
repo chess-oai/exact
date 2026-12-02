@@ -55,16 +55,11 @@ pub(super) fn undeclared(checking: &Checking<'_>, out: &mut Vec<LowerError>) {
         }
     }
     let mut seen = BTreeSet::new();
-    // The operands of a concatenation already read whole, which are not read
-    // again as a shorter path.
-    let mut joined = BTreeSet::new();
     let mut check = |e: &Expr| {
-        e.walk().for_each(|e| {
-            if let Some(warning) = path(e, &declared, &mut joined) {
-                let at = warning.span;
-                if seen.insert((at.source_id, at.line, at.col, at.end_col)) {
-                    out.push(warning);
-                }
+        paths(e, &declared, |warning| {
+            let at = warning.span;
+            if seen.insert((at.source_id, at.line, at.col, at.end_col)) {
+                out.push(warning);
             }
         })
     };
@@ -130,11 +125,23 @@ fn assigned(body: &[Stmt], names: &BTreeSet<String>, out: &mut BTreeSet<*const E
     }
 }
 
-/// The warning for `e` when it is a WAV path no declared sound can be.
-fn path(e: &Expr, declared: &[&str], joined: &mut BTreeSet<*const Expr>) -> Option<LowerError> {
-    if joined.contains(&(e as *const Expr)) {
-        return None;
+/// Visit paths in source order. Read each `+` as one path, while still
+/// visiting expressions inside its operands, such as a call's arguments.
+fn paths(e: &Expr, declared: &[&str], mut warn: impl FnMut(LowerError)) {
+    let mut pending = vec![(e, false)];
+    while let Some((e, in_concat)) = pending.pop() {
+        if !in_concat {
+            path(e, declared).into_iter().for_each(&mut warn);
+        }
+        let concat = matches!(e, Expr::Binary(BinOp::Add, ..));
+        let start = pending.len();
+        pending.extend(e.operands().map(|operand| (operand, concat)));
+        pending[start..].reverse();
     }
+}
+
+/// The warning for `e` when it is a WAV path no declared sound can be.
+fn path(e: &Expr, declared: &[&str]) -> Option<LowerError> {
     let span = match e {
         Expr::Str(text, span) => {
             if !text.starts_with("assets/") || !wav(text) || declared.contains(&text.as_str()) {
@@ -152,7 +159,7 @@ fn path(e: &Expr, declared: &[&str], joined: &mut BTreeSet<*const Expr>) -> Opti
         _ => return None,
     };
     let mut pieces = Vec::new();
-    built(e, &mut pieces, joined);
+    built(e, &mut pieces);
     // A sound is under `assets/` (LLP 1096 D1): a built path whose fixed
     // text says nothing of it may name a file of another kind.
     let under_assets = pieces
@@ -191,15 +198,12 @@ fn path(e: &Expr, declared: &[&str], joined: &mut BTreeSet<*const Expr>) -> Opti
 
 /// The pieces of a template or a concatenation, left to right, adjacent
 /// texts and holes merged: a literal or a template's text is fixed, any
-/// other operand or interpolation a hole. Each operand of a `+` is marked
-/// `joined`, so it is not read again alone.
-fn built(e: &Expr, out: &mut Vec<Piece>, joined: &mut BTreeSet<*const Expr>) {
+/// other operand or interpolation a hole.
+fn built(e: &Expr, out: &mut Vec<Piece>) {
     match e {
         Expr::Binary(BinOp::Add, a, b, _) => {
-            for operand in [a, b] {
-                joined.insert(&**operand as *const Expr);
-                built(operand, out, joined);
-            }
+            built(a, out);
+            built(b, out);
         }
         Expr::Template(parts, _) => {
             for part in parts {
@@ -266,6 +270,8 @@ fn fits(pieces: &[Piece], path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contract_syntax::Span;
+    use std::sync::Arc;
 
     fn pieces(spec: &str) -> Vec<Piece> {
         let mut out = Vec::new();
@@ -292,5 +298,22 @@ mod tests {
         // The fixed text at the end is not taken twice: `x.wav` cannot be `.wav` and `x.wav` both.
         assert!(!fits(&pieces("assets/x.wav*.wav"), "assets/x.wav"));
         assert!(fits(&pieces("assets/x.wav*.wav"), "assets/x.wavy.wav"));
+    }
+
+    #[test]
+    fn a_shared_concat_operand_can_still_warn_at_another_use() {
+        let at = Span::point(1, 1);
+        let wav = Arc::new(Expr::Str("assets/chime.wav".into(), at));
+        let backup = Expr::Binary(
+            BinOp::Add,
+            wav.clone(),
+            Expr::Str(".bak".into(), at).into(),
+            at,
+        );
+        let comparison = Expr::Binary(BinOp::Eq, backup.into(), wav, at);
+        let mut warnings = Vec::new();
+        paths(&comparison, &[], |warning| warnings.push(warning));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].span, at);
     }
 }

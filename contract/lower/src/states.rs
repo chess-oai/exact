@@ -344,7 +344,7 @@ fn cases(
     out: &mut Vec<(Option<Expr>, Expr)>,
 ) -> bool {
     let and = |a: &Option<Expr>, b: Expr| match a {
-        Some(a) => Expr::Binary(BinOp::And, Box::new(a.clone()), Box::new(b), span),
+        Some(a) => Expr::Binary(BinOp::And, a.clone().into(), b.into(), span),
         None => b,
     };
     match value {
@@ -500,8 +500,8 @@ impl Lowerer<'_> {
                         Ty::Bool => v,
                         _ => Expr::Binary(
                             BinOp::Eq,
-                            Box::new(v.clone()),
-                            Box::new(Expr::Str("true".into(), v.span())),
+                            v.clone().into(),
+                            Expr::Str("true".into(), v.span()).into(),
                             v.span(),
                         ),
                     }
@@ -509,7 +509,7 @@ impl Lowerer<'_> {
                 _ => v,
             };
             checked = Some(match checked {
-                Some(c) => Expr::Binary(BinOp::Or, Box::new(c), Box::new(v), span),
+                Some(c) => Expr::Binary(BinOp::Or, c.into(), v.into(), span),
                 None => v,
             });
         }

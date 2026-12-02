@@ -369,8 +369,8 @@ impl<'a> Cx<'a> {
             Expr::Ident(..) => Ok(e.clone()),
             Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b, span) => Ok(Expr::Binary(
                 *op,
-                Box::new(self.place(a, bound, false, next_depth, nodes)?),
-                Box::new(self.place(b, bound, true, next_depth, nodes)?),
+                Arc::new(self.place(a, bound, false, next_depth, nodes)?),
+                Arc::new(self.place(b, bound, true, next_depth, nodes)?),
                 *span,
             )),
             Expr::Ternary(c, a, b, span) => Ok(Expr::Ternary(
@@ -563,8 +563,8 @@ fn try_map_children(
         Expr::NamedArg(n, x, s) => Expr::NamedArg(n.clone(), Box::new(f(x)?), *s),
         Expr::Typed(x, t, s) => Expr::Typed(Box::new(f(x)?), t.clone(), *s),
         Expr::Binary(op, x, y, s) => {
-            let x = Box::new(f(x)?);
-            Expr::Binary(*op, x, Box::new(f(y)?), *s)
+            let x = f(x)?.into();
+            Expr::Binary(*op, x, f(y)?.into(), *s)
         }
         Expr::Ternary(x, y, z, s) => {
             let (x, y) = (Box::new(f(x)?), Box::new(f(y)?));

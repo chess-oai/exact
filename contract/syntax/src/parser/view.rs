@@ -218,8 +218,8 @@ impl Parser {
                 tag: 0,
                 cond: Expr::Binary(
                     BinOp::Eq,
-                    Box::from(subject.clone()),
-                    Box::from(Expr::Str(host, case)),
+                    subject.clone().into(),
+                    Expr::Str(host, case).into(),
                     case,
                 ),
                 then,

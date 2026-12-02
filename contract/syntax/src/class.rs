@@ -271,37 +271,32 @@ mod tests {
     fn const_bool_folds_literals_and_leaves_runtime_alone() {
         let eq = Expr::Binary(
             BinOp::Eq,
-            Box::new(Expr::Str("ghost".into(), sp())),
-            Box::new(Expr::Str("ghost".into(), sp())),
+            Expr::Str("ghost".into(), sp()).into(),
+            Expr::Str("ghost".into(), sp()).into(),
             sp(),
         );
         assert_eq!(eval_const_bool(&eq), Some(true));
 
         let ne = Expr::Binary(
             BinOp::Eq,
-            Box::new(Expr::Str("primary".into(), sp())),
-            Box::new(Expr::Str("ghost".into(), sp())),
+            Expr::Str("primary".into(), sp()).into(),
+            Expr::Str("ghost".into(), sp()).into(),
             sp(),
         );
         assert_eq!(eval_const_bool(&ne), Some(false));
 
         let runtime = Expr::Binary(
             BinOp::Eq,
-            Box::new(Expr::Ident("variant".into(), sp())),
-            Box::new(Expr::Str("ghost".into(), sp())),
+            Expr::Ident("variant".into(), sp()).into(),
+            Expr::Str("ghost".into(), sp()).into(),
             sp(),
         );
         assert_eq!(eval_const_bool(&runtime), None);
 
         // Short-circuiting `&&` and `||`.
-        let short_and = Expr::Binary(
-            BinOp::And,
-            Box::new(ne.clone()),
-            Box::new(runtime.clone()),
-            sp(),
-        );
+        let short_and = Expr::Binary(BinOp::And, ne.clone().into(), runtime.clone().into(), sp());
         assert_eq!(eval_const_bool(&short_and), Some(false));
-        let short_or = Expr::Binary(BinOp::Or, Box::new(eq.clone()), Box::new(runtime), sp());
+        let short_or = Expr::Binary(BinOp::Or, eq.clone().into(), runtime.into(), sp());
         assert_eq!(eval_const_bool(&short_or), Some(true));
     }
 }

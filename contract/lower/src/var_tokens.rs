@@ -592,8 +592,8 @@ fn value(e: &mut Expr, tokens: &Tokens, mode: Mode, out: &mut Rewritten, refused
             value(body, tokens, mode, out, refused);
         }
         Expr::Binary(contract_syntax::BinOp::Add, left, right, _) => {
-            value(left, tokens, mode, out, refused);
-            value(right, tokens, mode, out, refused);
+            value(std::sync::Arc::make_mut(left), tokens, mode, out, refused);
+            value(std::sync::Arc::make_mut(right), tokens, mode, out, refused);
         }
         _ => {}
     }

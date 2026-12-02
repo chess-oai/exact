@@ -377,8 +377,8 @@ mod tests {
             value: Box::new(Expr::Ident("root".into(), s)),
             body: Box::new(Expr::Binary(
                 BinOp::Add,
-                Box::new(Expr::Ident("local".into(), s)),
-                Box::new(Expr::Ident("item".into(), s)),
+                Expr::Ident("local".into(), s).into(),
+                Expr::Ident("item".into(), s).into(),
                 s,
             )),
             span: s,
@@ -550,8 +550,8 @@ component Label
             value: Box::new(Expr::Ident("item".into(), s)),
             body: Box::new(Expr::Binary(
                 BinOp::Add,
-                Box::new(Expr::Ident("shadow".into(), s)),
-                Box::new(Expr::Ident("root".into(), s)),
+                Expr::Ident("shadow".into(), s).into(),
+                Expr::Ident("root".into(), s).into(),
                 s,
             )),
             span: s,

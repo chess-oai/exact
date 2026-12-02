@@ -380,8 +380,11 @@ impl<'a> Walk<'a> {
             | Expr::Some(e, _)
             | Expr::NamedArg(_, e, _)
             | Expr::Typed(e, _, _) => self.collect_dependencies(e, out),
-            Expr::Binary(_, a, b, _)
-            | Expr::Let {
+            Expr::Binary(_, a, b, _) => {
+                self.collect_dependencies(a, out);
+                self.collect_dependencies(b, out);
+            }
+            Expr::Let {
                 value: a, body: b, ..
             } => {
                 self.collect_dependencies(a, out);
@@ -600,7 +603,7 @@ fn read(value: &Expr, resolve: &impl Fn(&str) -> Option<Expr>) -> Option<Expr> {
             };
             match known {
                 Some(value) => Expr::Bool(value, span),
-                None => Expr::Binary(*op, Box::new(a), Box::new(b), span),
+                None => Expr::Binary(*op, a.into(), b.into(), span),
             }
         }
         _ => return None,

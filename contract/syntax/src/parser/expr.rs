@@ -142,7 +142,7 @@ impl Parser {
             let span = left.span();
             self.built(depth.max(self.last), span)?;
             depth = self.last;
-            left = Expr::Binary(op, Box::new(left), Box::new(right), span);
+            left = Expr::Binary(op, left.into(), right.into(), span);
         }
         self.last = depth;
         Ok(left)

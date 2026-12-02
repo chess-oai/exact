@@ -19,6 +19,7 @@ use crate::rng::Rng;
 use contract_syntax::{BinOp, Expr, File, Node, Stmt, TemplatePart};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 /// How a mutant was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +231,10 @@ fn walk_expr(e: &mut Expr, role: Role, f: &mut dyn FnMut(&mut Expr, Role) -> boo
         Expr::Call(_, args, _) | Expr::List(args, _) => {
             args.iter_mut().any(|a| walk_expr(a, Role::Plain, f))
         }
-        Expr::Binary(_, a, b, _) => walk_expr(a, Role::Plain, f) || walk_expr(b, Role::Plain, f),
+        Expr::Binary(_, a, b, _) => {
+            walk_expr(Arc::make_mut(a), Role::Plain, f)
+                || walk_expr(Arc::make_mut(b), Role::Plain, f)
+        }
         Expr::Ternary(c, a, b, _) => {
             walk_expr(c, Role::Cond, f)
                 || walk_expr(a, Role::Plain, f)
@@ -366,7 +370,7 @@ fn mutate(file: &mut File, kind: Kind, rng: &mut Rng) -> Option<String> {
             (Kind::Eq, Expr::Binary(op, a, b, _)) => {
                 let new = other_literal(a, rng);
                 let w = format!("{op:?} with right operand {}", describe(&new));
-                **b = new;
+                *b = Arc::new(new);
                 w
             }
             (Kind::Cond, _) => {

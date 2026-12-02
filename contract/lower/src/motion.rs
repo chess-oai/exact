@@ -216,8 +216,8 @@ fn rewrite(e: &mut Expr, tokens: &[(String, String)], sites: &mut Named) {
         }
         // A concatenation's strings (`"opacity " + "duration.fast"`).
         Expr::Binary(contract_syntax::BinOp::Add, left, right, _) => {
-            rewrite(left, tokens, sites);
-            rewrite(right, tokens, sites);
+            rewrite(std::sync::Arc::make_mut(left), tokens, sites);
+            rewrite(std::sync::Arc::make_mut(right), tokens, sites);
         }
         _ => {}
     }

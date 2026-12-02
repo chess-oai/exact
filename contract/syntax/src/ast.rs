@@ -1254,7 +1254,7 @@ pub enum Expr {
     /// A unary operation.
     Unary(UnOp, Box<Expr>, Span),
     /// A binary operation.
-    Binary(BinOp, Box<Expr>, Box<Expr>, Span),
+    Binary(BinOp, Arc<Expr>, Arc<Expr>, Span),
     /// `cond ? a : b`.
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>, Span),
     /// `match subject { case some(x) => a, case none => b }`.
