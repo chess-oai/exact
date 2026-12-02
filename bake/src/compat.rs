@@ -150,11 +150,11 @@ impl Compat {
 
 #[path = "compat_sources.rs"]
 mod sources;
-pub(crate) use sources::Sources;
 pub use sources::{
     compatibility_id, compatibility_id_pinned, compatibility_id_sources,
     compatibility_id_sources_with_entries,
 };
+pub(crate) use sources::{Compiled, Sources};
 
 /// `deploy.store.<platform>`, but `"0"` for a Mac App Store build (`EXACT_APPSTORE`,
 /// which `host/apple/build.mjs --appstore` sets): App Review Guideline 2.4.5(vii)
@@ -227,8 +227,8 @@ pub(crate) fn compatibility_id_inner(
     // The source plan supplies colours and declared reach; the baked plan
     // below also accounts for the shipped boot values.
     let owned;
-    let plan = if let Some((plan, _)) = compiled {
-        Some(plan)
+    let plan = if let Some(source) = &compiled {
+        Some(source.plan)
     } else {
         owned = crate::colors::compiled(app_dir)?;
         owned.as_ref()
@@ -349,7 +349,7 @@ pub(crate) fn compatibility_id_inner(
             manifest,
             Path::new(&out),
             entries,
-            compiled.and_then(|(plan, map)| map.map(|map| (plan, map))),
+            compiled,
         )?;
     }
     Ok(compat)

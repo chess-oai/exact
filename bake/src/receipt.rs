@@ -60,7 +60,7 @@ pub(crate) fn emit(
     manifest: &Manifest,
     out: &Path,
     entries: &std::collections::BTreeMap<String, contract::snapshot::Entry>,
-    compiled: Option<(&exact_plan::Plan, &contract::SourceMap)>,
+    compiled: Option<crate::compat::Compiled<'_>>,
 ) -> Result<(), String> {
     let (platform, target) = destination;
     crate::widgets::check_watch_sources(app, out, target, entries)?;
@@ -93,7 +93,10 @@ pub(crate) fn emit(
             plan.app_id, manifest.id
         ));
     }
-    source_map(trust, app, out, &plan, &plan_bytes, compiled);
+    let mapped = compiled
+        .as_ref()
+        .and_then(|s| s.map.map(|map| (s.plan, map)));
+    source_map(trust, app, out, &plan, &plan_bytes, mapped);
     let plan_card = json!({"sha256": hash(&plan_bytes), "bytes": plan_bytes.len()});
     let (mut assets, thinned) = asset_cards(app, out, manifest, platform)?;
     // A binary whose roster holds one texture family has a renderer that
@@ -174,7 +177,11 @@ pub(crate) fn emit(
             }
         }
     }
-    graph["contractSources"] = json!(contract::source_graph(&app.join("app.contract"))
+    let inputs = compiled.map_or_else(
+        || contract::source_graph(&app.join("app.contract")),
+        |s| s.graph,
+    );
+    graph["contractSources"] = json!(inputs
         .sources
         .into_iter()
         .map(|s| s.path)

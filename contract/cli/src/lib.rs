@@ -598,11 +598,13 @@ pub fn fix_uses(path: &Path) -> Result<(Vec<WrittenUses>, Vec<CompileError>), Ve
     Ok((written, Vec::new()))
 }
 
-/// For a build script: `cargo:rerun-if-changed` for every source compiling
-/// `path` reads, and each package's `package.json` (LLP 1091 D10), so an
-/// edit to a used file or a library rebuilds the plan, not only an edit to
-/// the root.
+/// Watch the sources and package manifests used by this build (LLP 1091 D10).
 pub fn rerun_if_changed(path: &Path) {
+    watch_sources(path);
+}
+
+/// Return the watched graph so the build receipt can use the same inputs.
+pub fn watch_sources(path: &Path) -> SourceGraph {
     // The builder also detects restored bytes whose mtime predates the bake.
     println!("cargo:rerun-if-env-changed=EXACT_BAKE_INPUTS");
     println!("cargo:rerun-if-env-changed=EXACT_BAKE_PACKAGE_DIR");
@@ -613,10 +615,8 @@ pub fn rerun_if_changed(path: &Path) {
             println!("cargo:rerun-if-changed={}", source.path.display());
         }
     }
-    // Cargo reruns a script whose path is missing on every build. The bake
-    // builder tracks its selected package's optional designs by existence;
-    // a linked bake records them before Cargo. Dependencies and direct Cargo
-    // watch the existing parent so an unchanged package stays warm.
+    // Cargo always rebuilds missing paths. Managed bakes track optional inputs
+    // by existence. Direct Cargo and dependencies watch the parent instead.
     let managed = std::env::var_os("EXACT_BAKE_PACKAGE_DIR")
         .zip(std::env::var_os("CARGO_MANIFEST_DIR"))
         .is_some_and(|(selected, current)| {
@@ -628,8 +628,7 @@ pub fn rerun_if_changed(path: &Path) {
     for consulted in graph.consulted.iter().filter(|path| path.exists()) {
         println!("cargo:rerun-if-changed={}", consulted.display());
     }
-    // A nearer `node_modules` an install could create or fill: installing
-    // edits the `package.json` and lockfile beside it, which exist.
+    // Installing a nearer node_modules edits the manifest or lock beside it.
     for consulted in graph.consulted.iter().filter(|path| !path.exists()) {
         // A package design or bundled SVG image not there yet.
         if consulted
@@ -660,6 +659,7 @@ pub fn rerun_if_changed(path: &Path) {
             }
         }
     }
+    graph
 }
 
 /// Canvas surface arguments checked against a game's emitted declaration

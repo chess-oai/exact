@@ -117,7 +117,7 @@ pub fn bake<D: DataSource>(
     // The plan reads the whole Contract source graph, not just its root. Keep
     // Cargo's build-script fingerprint aligned with the compiler's imports so
     // an edit to a component file reruns this bake.
-    contract::rerun_if_changed(&app.join("app.contract"));
+    let graph = contract::watch_sources(&app.join("app.contract"));
     let manifest = contract::Manifest::read(&app).unwrap_or_else(|e| panic!("app.json: {e}"));
     let source = app.join("app.contract");
     let development = matches!(
@@ -188,7 +188,7 @@ pub fn bake<D: DataSource>(
         Some(&grants),
         None,
         host_work,
-        crate::compat::Sources::compiled(&plan, map.as_ref()),
+        crate::compat::Sources::compiled(&plan, map.as_ref(), graph),
     )
     .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     drop((plan, map));

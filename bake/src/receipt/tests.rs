@@ -456,6 +456,7 @@ fn a_development_bake_leaves_its_plans_source_map() {
     let target = "aarch64-apple-darwin";
     let fallback =
         crate::compatibility_id(&app, "macos", target, &manifest, Some(""), false).unwrap();
+    let graph = contract::watch_sources(&path);
     let reused_compat = crate::compat::compatibility_id_inner(
         &app,
         ("macos", target),
@@ -463,7 +464,7 @@ fn a_development_bake_leaves_its_plans_source_map() {
         Some(""),
         None,
         false,
-        crate::compat::Sources::compiled(&compiled, Some(&locations)),
+        crate::compat::Sources::compiled(&compiled, Some(&locations), graph),
     )
     .unwrap();
     assert_eq!(fallback.to_json(), reused_compat.to_json());

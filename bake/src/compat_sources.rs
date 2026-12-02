@@ -113,16 +113,23 @@ pub(crate) struct Sources<'a> {
     pub(super) entries: Option<&'a std::collections::BTreeMap<String, contract::snapshot::Entry>>,
     pub(super) module: Option<&'a serde_json::Value>,
     pub(super) settings: Option<&'a serde_json::Value>,
-    pub(super) compiled: Option<(&'a exact_plan::Plan, Option<&'a contract::SourceMap>)>,
+    pub(super) compiled: Option<Compiled<'a>>,
+}
+
+pub(crate) struct Compiled<'a> {
+    pub plan: &'a exact_plan::Plan,
+    pub map: Option<&'a contract::SourceMap>,
+    pub graph: contract::SourceGraph,
 }
 
 impl<'a> Sources<'a> {
     pub(crate) fn compiled(
         plan: &'a exact_plan::Plan,
         map: Option<&'a contract::SourceMap>,
+        graph: contract::SourceGraph,
     ) -> Self {
         Self {
-            compiled: Some((plan, map)),
+            compiled: Some(Compiled { plan, map, graph }),
             ..Self::default()
         }
     }
