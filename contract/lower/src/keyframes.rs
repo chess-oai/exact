@@ -30,7 +30,7 @@ impl<'a> Context<'a> {
     }
 
     pub(crate) fn template_constant(&self, e: &Expr, string_only: bool) -> Option<String> {
-        if matches!(e, Expr::Ident(..)) {
+        if needs_runtime_input(e) {
             return None;
         }
         let ty = contract_types::infer(e, self.scope, self.shapes).ok()?;
@@ -68,6 +68,30 @@ impl<'a> Context<'a> {
                 .failure
                 .unwrap_or_else(|| "the expression has no constant number or string value".into())
         })
+    }
+}
+
+// A template fold has no values for free names. Follow only operands that
+// must run, without entering a branch or introducing a local binding.
+fn needs_runtime_input(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(..) => true,
+        Expr::Binary(BinOp::And | BinOp::Or, left, ..) => needs_runtime_input(left),
+        Expr::Ternary(cond, ..) => needs_runtime_input(cond),
+        Expr::Match { subject, .. } => needs_runtime_input(subject),
+        Expr::Let { value, .. } => needs_runtime_input(value),
+        Expr::Arrow { .. } | Expr::Str(..) | Expr::Number(..) | Expr::Bool(..) | Expr::None(_) => {
+            false
+        }
+        Expr::Binary(..)
+        | Expr::Call(..)
+        | Expr::List(..)
+        | Expr::Template(..)
+        | Expr::Member(..)
+        | Expr::NamedArg(..)
+        | Expr::Some(..)
+        | Expr::Typed(..)
+        | Expr::Unary(..) => expr.operands().any(needs_runtime_input),
     }
 }
 
@@ -693,6 +717,38 @@ mod tests {
                 expected,
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn template_folding_checks_only_required_operands_for_runtime_inputs() {
+        let mut scope = Scope::default();
+        scope.push(vec![
+            ("amount".into(), Ref::Prop(0), Ty::Number),
+            ("cell".into(), Ref::Prop(1), Ty::Record("Cell".into())),
+        ]);
+        let mut shapes = Shapes::default();
+        shapes
+            .map
+            .insert("Cell".into(), vec![("amount".into(), Ty::Number)]);
+        shapes.declared.insert("Cell".into());
+        let context = Context::new([], &scope, &shapes);
+        for (body, expected) in [
+            ("1 + cell.amount", None),
+            ("min(1, amount)", None),
+            ("sum([1, amount])", None),
+            ("true ? 1 : amount", Some("1")),
+            ("false && amount > 0 ? 2 : 3", Some("3")),
+            ("sum(range(0).map(i => amount))", Some("0")),
+            ("Cell(amount=2).amount", Some("2")),
+            (
+                "match some(2) { case some(x) => x, case none => amount }",
+                Some("2"),
+            ),
+        ] {
+            let file = contract_syntax::parse(&format!("fn value(): number = {body}\n")).unwrap();
+            let actual = context.template_constant(&file.fns[0].body, false);
+            assert_eq!(actual.as_deref(), expected, "{body}");
         }
     }
 
