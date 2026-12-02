@@ -89,6 +89,7 @@ pub use contract_types::strings::Strings;
 /// crate its grants for the compatibility id (`Caltrain.grants()`).
 pub use exact_runner::DataSource;
 mod preload;
+mod rerun;
 pub use logic::{
     apple_linked, linux_entry, native_storage_constructor, rust_entry, rust_entry_composed,
     rust_entry_naming, web_linked, web_rust_mode,
@@ -98,6 +99,7 @@ pub use manifest::{Control, ControlAction};
 pub use map::{compile_for_comparison, plan_digest, ComparisonInput, SourceMap};
 pub use module_rust::{build_module_rust, module_rust, module_rust_path};
 pub use preload::preload_expression;
+pub use rerun::{rerun_if_changed, watch_sources};
 pub use resolve::Origin;
 pub use rust::{build_rust, compile_path_for_rust, rust, write_output};
 pub use sources::{
@@ -596,70 +598,6 @@ pub fn fix_uses(path: &Path) -> Result<(Vec<WrittenUses>, Vec<CompileError>), Ve
         }
     }
     Ok((written, Vec::new()))
-}
-
-/// Watch the sources and package manifests used by this build (LLP 1091 D10).
-pub fn rerun_if_changed(path: &Path) {
-    watch_sources(path);
-}
-
-/// Return the watched graph so the build receipt can use the same inputs.
-pub fn watch_sources(path: &Path) -> SourceGraph {
-    // The builder also detects restored bytes whose mtime predates the bake.
-    println!("cargo:rerun-if-env-changed=EXACT_BAKE_INPUTS");
-    println!("cargo:rerun-if-env-changed=EXACT_BAKE_PACKAGE_DIR");
-    println!("cargo:rerun-if-changed={}", path.display());
-    let graph = source_graph(path);
-    for source in &graph.sources {
-        if source.path.is_absolute() {
-            println!("cargo:rerun-if-changed={}", source.path.display());
-        }
-    }
-    // Cargo always rebuilds missing paths. Managed bakes track optional inputs
-    // by existence. Direct Cargo and dependencies watch the parent instead.
-    let managed = std::env::var_os("EXACT_BAKE_PACKAGE_DIR")
-        .zip(std::env::var_os("CARGO_MANIFEST_DIR"))
-        .is_some_and(|(selected, current)| {
-            std::fs::canonicalize(selected)
-                .ok()
-                .zip(std::fs::canonicalize(current).ok())
-                .is_some_and(|(selected, current)| selected == current)
-        });
-    for consulted in graph.consulted.iter().filter(|path| path.exists()) {
-        println!("cargo:rerun-if-changed={}", consulted.display());
-    }
-    // Installing a nearer node_modules edits the manifest or lock beside it.
-    for consulted in graph.consulted.iter().filter(|path| !path.exists()) {
-        // A package design or bundled SVG image not there yet.
-        if consulted
-            .extension()
-            .is_some_and(|e| e == "forma" || e.eq_ignore_ascii_case("svg"))
-        {
-            println!(
-                "cargo:metadata=exact-optional-input={}",
-                consulted.display()
-            );
-            if !managed {
-                if let Some(dir) = consulted.ancestors().skip(1).find(|dir| dir.is_dir()) {
-                    println!("cargo:rerun-if-changed={}", dir.display());
-                }
-            }
-            continue;
-        }
-        let Some(modules) = consulted
-            .ancestors()
-            .find(|a| a.file_name().is_some_and(|n| n == "node_modules"))
-        else {
-            continue;
-        };
-        for file in ["package.json", "bun.lock", "package-lock.json"] {
-            let beside = modules.with_file_name(file);
-            if beside.is_file() {
-                println!("cargo:rerun-if-changed={}", beside.display());
-            }
-        }
-    }
-    graph
 }
 
 /// Canvas surface arguments checked against a game's emitted declaration
