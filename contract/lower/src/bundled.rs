@@ -49,9 +49,13 @@ pub(crate) fn check(view: &View<'_>, root: &Path) -> (Vec<LowerError>, Vec<Lower
 /// Literal bundled SVG images the build may read, including files not yet
 /// present. Watchers use the same path and expression rules as lowering.
 pub fn image_svg_paths(file: &File) -> Vec<String> {
+    image_svg_paths_from_view(&contract_syntax::inline(file).unwrap_or_default())
+}
+
+/// Literal SVG paths from the expanded view before any branches are pruned.
+pub fn image_svg_paths_from_view(view: &[Node]) -> Vec<String> {
     let mut paths = Vec::new();
-    let view = contract_syntax::inline(file).unwrap_or_default();
-    let elements = Node::walk(&view).filter_map(|node| match node {
+    let elements = Node::walk(view).filter_map(|node| match node {
         Node::Element {
             tag,
             positional,

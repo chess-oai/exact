@@ -115,6 +115,7 @@ pub fn compile_path_advised(
         false,
         profile,
         Some((warning_limit, &mut warnings)),
+        None,
     );
     if !refused.errors.is_empty() {
         warnings.clear();

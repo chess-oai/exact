@@ -1,7 +1,48 @@
 //! What a build script tells Cargo to watch for a Contract entry.
 
-use crate::{source_graph, SourceGraph};
+use crate::SourceGraph;
+use contract_syntax::File;
 use std::path::Path;
+use std::sync::mpsc;
+
+pub(super) type WatchOutput = mpsc::Sender<(File, Vec<String>)>;
+
+/// A native build's optional link back to its Cargo input scan.
+#[doc(hidden)]
+pub struct NativeWatch<'a> {
+    path: &'a Path,
+    output: Option<WatchOutput>,
+}
+
+impl NativeWatch<'_> {
+    /// Compile the watched entry, reporting its image paths before pruning.
+    pub fn compile(
+        self,
+        path: &Path,
+        mapped: bool,
+    ) -> Result<(crate::Plan, Option<crate::SourceMap>), Vec<crate::CompileError>> {
+        let Some(output) = self.output.filter(|_| same_entry(path, self.path)) else {
+            return crate::compile_path_all(path, mapped);
+        };
+        let src = crate::read_source(path).map_err(|error| vec![error])?;
+        crate::compile_path_warned(
+            path,
+            &src,
+            mapped,
+            true,
+            contract_lower::Profile::Web,
+            None,
+            None,
+            Some(crate::CompileCapture::Watch(output)),
+        )
+    }
+}
+
+// A development compile can name the canonical path to the watched entry.
+fn same_entry(path: &Path, watch_path: &Path) -> bool {
+    watch_path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && (path == watch_path || watch_path.canonicalize().is_ok_and(|entry| entry == path))
+}
 
 /// [`watch_sources`], for a build script that does not need the graph.
 pub fn rerun_if_changed(path: &Path) {
@@ -13,20 +54,39 @@ pub fn rerun_if_changed(path: &Path) {
 pub fn watch_native_build<T>(
     path: &Path,
     parallel: bool,
-    compile: impl FnOnce() -> T,
+    compile: impl for<'a> FnOnce(NativeWatch<'a>) -> T,
 ) -> (SourceGraph, T) {
-    let watch = || watch_sources(path);
+    let ordinary = || watch_sources(path);
+    let without_output = || NativeWatch { path, output: None };
     if !parallel || crate::sources::has_source_text_overrides() {
-        return (watch(), compile());
+        return (ordinary(), compile(without_output()));
     }
+    let (output, input) = mpsc::channel::<(File, Vec<String>)>();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
-            .spawn_scoped(scope, watch);
+            .spawn_scoped(scope, move || {
+                watch_graph(path, |raw| {
+                    // The sender drops if checking fails or the caller compiles another entry.
+                    if let Ok((file, paths)) = input.recv() {
+                        if contract_syntax::inline::same_image_inputs(
+                            raw,
+                            &file,
+                            contract_lower::tags::style,
+                        ) {
+                            return paths;
+                        }
+                    }
+                    contract_lower::image_svg_paths(raw)
+                })
+            });
         let Ok(worker) = worker else {
-            return (watch(), compile());
+            return (ordinary(), compile(without_output()));
         };
-        let compiled = compile();
+        let compiled = compile(NativeWatch {
+            path,
+            output: Some(output),
+        });
         let graph = worker
             .join()
             .unwrap_or_else(|error| std::panic::resume_unwind(error));
@@ -39,11 +99,16 @@ pub fn watch_native_build<T>(
 /// edit to a used file or a library rebuilds the plan, not only an edit to
 /// the root. Returns the graph it watched, so a receipt lists the same sources.
 pub fn watch_sources(path: &Path) -> SourceGraph {
+    watch_graph(path, contract_lower::image_svg_paths)
+}
+
+fn watch_graph(path: &Path, images: impl FnOnce(&File) -> Vec<String>) -> SourceGraph {
     // The builder also detects restored bytes whose mtime predates the bake.
     println!("cargo:rerun-if-env-changed=EXACT_BAKE_INPUTS");
     println!("cargo:rerun-if-env-changed=EXACT_BAKE_PACKAGE_DIR");
     println!("cargo:rerun-if-changed={}", path.display());
-    let graph = source_graph(path);
+    let graph = crate::graph_base_for(path, None, images)
+        .map_or_else(|refused| refused, |base| base.tail());
     for source in &graph.sources {
         if source.path.is_absolute() {
             println!("cargo:rerun-if-changed={}", source.path.display());

@@ -477,7 +477,7 @@ fn dependencies(expr: &Expr, indices: &BTreeMap<&str, usize>, out: &mut BTreeSet
 
 /// Every name written outside `c`'s derives: the derives any of its view,
 /// states, provides, actions, resources, or tasks may read.
-fn read_outside_derives(c: &Component) -> BTreeSet<&str> {
+pub(super) fn read_outside_derives(c: &Component) -> BTreeSet<&str> {
     fn expr<'a>(e: &'a Expr, out: &mut BTreeSet<&'a str>) {
         if let Expr::Ident(name, _) | Expr::Call(name, _, _) = e {
             out.insert(name);

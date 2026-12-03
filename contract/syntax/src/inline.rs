@@ -25,6 +25,7 @@ use std::rc::Rc;
 
 pub mod calls;
 mod derives;
+mod image_inputs;
 mod place;
 mod subst;
 #[cfg(test)]
@@ -32,6 +33,7 @@ mod tests;
 mod use_node;
 
 pub use derives::resolved_derives;
+pub use image_inputs::same_image_inputs;
 use place::{Siblings, Steps};
 pub use place::{SourceKind, SourceStep};
 use subst::{renamed_locals, subst_expr, subst_stmts, Subst};

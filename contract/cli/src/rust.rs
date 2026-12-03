@@ -115,6 +115,7 @@ pub fn compile_path_for_rust(
         false,
         contract_lower::Profile::Web,
         None,
+        None,
     )?;
     Ok((plan, call_records))
 }

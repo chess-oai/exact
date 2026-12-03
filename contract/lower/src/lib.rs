@@ -24,7 +24,7 @@ mod aspect_fit;
 mod atoms;
 mod box_transform;
 mod bundled;
-pub use bundled::image_svg_paths;
+pub use bundled::{image_svg_paths, image_svg_paths_from_view};
 mod buttons;
 mod cells;
 mod class;

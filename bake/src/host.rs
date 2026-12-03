@@ -119,7 +119,7 @@ pub fn bake<D: DataSource>(
         && platform == "windows"
         && env::var_os("CARGO").is_some()
         && env::var("NUM_JOBS").as_deref() != Ok("1");
-    let (graph, (manifest, compiled)) = contract::watch_native_build(&source, parallel, || {
+    let (graph, (manifest, compiled)) = contract::watch_native_build(&source, parallel, |watch| {
         let manifest = contract::Manifest::read(&app).unwrap_or_else(|e| panic!("app.json: {e}"));
         let development = matches!(
             env::var("EXACT_UPDATE_TRUST").as_deref(),
@@ -144,7 +144,9 @@ pub fn bake<D: DataSource>(
         let compiled = if project_swift {
             contract::forma_gen::compile_path_swift(path, mapped)
         } else {
-            contract::compile_path_all(path, mapped).map(|(plan, map)| (plan, map, None))
+            watch
+                .compile(path, mapped)
+                .map(|(plan, map)| (plan, map, None))
         };
         (manifest, compiled)
     });
