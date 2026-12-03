@@ -131,4 +131,127 @@ mod tests {
         assert!(matches!(image(&compiled), Expr::Call(name, ..) if name == "asset"));
         assert!(!same_image_inputs(&raw, &compiled, |_| false));
     }
+
+    const APP: &str = "fn twice(x: number): number = x * 2\n\
+        routes nav\n  home \"/\"\n\n\
+        component App\n  state n = 0\n  derive wide = twice(n)\n\
+        \x20 resource feed = fetchFeed(\"a\") as shape Feed\n\
+        \x20 action go\n    send saved = save(n)\n\
+        \x20 view\n    text \"a\" height=wide width=\"var(--w)\"\n\
+        \x20   Badge(stem=\"ink\")\n    image \"assets/plain.svg\" id=\"logo\"\n\n\
+        component Badge\n  props\n    stem: string\n  view\n    image `assets/${stem}.svg`\n";
+
+    fn style(name: &str) -> bool {
+        matches!(name, "height" | "width" | "id")
+    }
+
+    fn images(file: &File) -> Vec<Expr> {
+        let view = super::super::inline(file).unwrap();
+        Node::walk(&view)
+            .filter_map(|node| match node {
+                Node::Element {
+                    tag, positional, ..
+                } if tag == "image" => positional.first().cloned(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn edit_view(file: &mut File, mut f: impl FnMut(&mut Node)) {
+        fn walk(nodes: &mut [Node], f: &mut impl FnMut(&mut Node)) {
+            for node in nodes {
+                f(node);
+                if let Node::Element { children, .. } | Node::Use { children, .. } = node {
+                    walk(children, f);
+                }
+            }
+        }
+        for c in &mut file.components {
+            walk(&mut c.view, &mut f);
+        }
+    }
+
+    // A design rewrite keeps the value's span.
+    fn set_attr(file: &mut File, name: &str, value: &str) {
+        edit_view(file, |node| {
+            if let Node::Element { attrs, .. } | Node::Use { args: attrs, .. } = node {
+                for a in attrs.iter_mut().filter(|a| a.name == name) {
+                    a.value = Expr::Str(value.into(), a.value.span());
+                }
+            }
+        });
+    }
+
+    fn str(s: &str) -> Expr {
+        Expr::Str(s.into(), Default::default())
+    }
+
+    // Reuse is allowed only where the expansions' image paths agree.
+    fn reused(raw: &File, compiled: &File) -> bool {
+        let same = same_image_inputs(raw, compiled, style);
+        if same {
+            assert_eq!(images(raw), images(compiled));
+        }
+        same
+    }
+
+    #[test]
+    fn inert_differences_keep_the_checked_image_paths() {
+        let raw = crate::parse(APP).unwrap();
+        assert!(reused(&raw, &raw.clone()));
+        let mut compiled = raw.clone();
+        set_attr(&mut compiled, "width", "3px");
+        compiled.components[0].resources[0].args = vec![str("b")];
+        let Stmt::Send { args, .. } = &mut compiled.components[0].actions[0].body[0] else {
+            panic!("expected the send");
+        };
+        *args = vec![str("payload")];
+        assert!(reused(&raw, &compiled));
+    }
+
+    #[test]
+    fn each_expansion_input_that_differs_forces_a_fresh_expansion() {
+        let raw = crate::parse(APP).unwrap();
+        let changed = |what: &str, raw: &File, f: &dyn Fn(&mut File)| {
+            let mut compiled = raw.clone();
+            f(&mut compiled);
+            assert_ne!(&compiled, raw, "{what}");
+            assert!(!reused(raw, &compiled), "{what}");
+        };
+        changed("routes", &raw, &|f| f.routes = None);
+        changed("a function", &raw, &|f| f.fns[0].body = str("x"));
+        changed("the components", &raw, &|f| drop(f.components.pop()));
+        changed("a prop", &raw, &|f| set_attr(f, "stem", "other"));
+        changed("an image path", &raw, &|f| {
+            edit_view(f, |node| {
+                if let Node::Element { positional, .. } = node {
+                    if let Some(Expr::Str(path, _)) = positional.first_mut() {
+                        if path == "assets/plain.svg" {
+                            *path = "assets/other.svg".into();
+                        }
+                    }
+                }
+            })
+        });
+        changed("a derive read", &raw, &|f| set_attr(f, "height", "24px"));
+        changed("an attribute the inliner places by", &raw, &|f| {
+            set_attr(f, "id", "mark")
+        });
+        changed("a derive", &raw, &|f| {
+            f.components[0].derives[0].expr = str("x")
+        });
+        let mut device = raw.clone();
+        device.components[0].resources[0].source = "exactViewport".into();
+        changed("a device fact's arguments", &device, &|f| {
+            f.components[0].resources[0].args = vec![str("b")]
+        });
+        // A record constructor the source had and the compiler did not.
+        let mut with_record = raw.clone();
+        with_record.shapes.push(crate::ast::ShapeDecl {
+            name: "Badge".into(),
+            fields: Vec::new(),
+            span: Default::default(),
+        });
+        assert!(!same_image_inputs(&with_record, &raw, style));
+    }
 }
