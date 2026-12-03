@@ -50,14 +50,16 @@ pub(super) fn determine_hypothetical_cross_size(
         // Sizes transferred through the aspect ratio clamp the hypothetical cross size
         // https://github.com/w3c/csswg-drafts/issues/10997
         // EXACT PATCH 12: never into a dimension the item sizes itself.
-        let sized = child.size_style.map(|d| !d.is_auto());
-        let ratio = child.aspect_ratio.and_then(|_| {
-            Ratio::of(&tree.get_flexbox_child_style(child.node), (child.padding + child.border).sum_axes())
-        });
-        let transferred_min_cross =
-            transfer_into_unsized(child.min_size, ratio, sized).cross(constants.dir);
-        let transferred_max_cross =
-            transfer_into_unsized(child.max_size, ratio, sized).cross(constants.dir);
+        let (transferred_min_cross, transferred_max_cross) = if child.aspect_ratio.is_some() {
+            let sized = child.size_style.map(|d| !d.is_auto());
+            let ratio = Ratio::of(&tree.get_flexbox_child_style(child.node), (child.padding + child.border).sum_axes());
+            (
+                transfer_into_unsized(child.min_size, ratio, sized).cross(constants.dir),
+                transfer_into_unsized(child.max_size, ratio, sized).cross(constants.dir),
+            )
+        } else {
+            (child.min_size.cross(constants.dir), child.max_size.cross(constants.dir))
+        };
 
         // EXACT PATCH 65: a single-line row's definite stretch also applies
         // during measurement (Flexbox §9.8). Overflow inside that item must
@@ -135,7 +137,7 @@ pub(super) fn determine_hypothetical_cross_size(
 
         let child_cross = child_cross.or_else(|| {
             if !constants.is_row && child.size_style.width.is_auto() && child.aspect_ratio.is_none()
-                && !tree.get_flexbox_child_style(child.node).is_compressible_replaced() {
+                && !child.is_compressible_replaced {
                 child_available_cross.into_option().map(|available_width| {
                     crate::compute::common::fit_content_width(
                         tree, child.node, Size { width: None, height: Some(child.target_size.height) },
@@ -374,7 +376,6 @@ pub(super) fn determine_used_cross_size(
         let line_cross_size = line.cross_size;
 
         for child in line.items.iter_mut() {
-            let child_style = tree.get_flexbox_child_style(child.node);
             // A cross size of `stretch` stretches to the flex line like align-self: stretch
             // (but regardless of the alignment style)
             child.target_size.set_cross(
@@ -383,21 +384,16 @@ pub(super) fn determine_used_cross_size(
                     // For some reason this particular usage of max_width is an exception to the rule that max_width's transfer
                     // using the aspect_ratio (if set). Both Chrome and Firefox agree on this. And reading the spec, it seems like
                     // a reasonable interpretation. Although it seems to me that the spec *should* apply aspect_ratio here.
+                    // EXACT PATCH 99: since Patch 12 leaves `child.max_size` untransferred and `node_inner_size.cross`
+                    // never changes after item generation, `child.max_size.cross(dir)` already holds the authored
+                    // (plus keyword) cross maximum without re-reading `child_style`.
                     let pb_sum = (child.padding + child.border).sum_axes();
-                    let box_sizing_adjustment = child.box_sizing_adjustment(&child_style);
-
-                    // EXACT PATCH 78: a keyword maximum, which resolves to none here,
-                    // is the item's resolved one.
-                    let max_size_ignoring_aspect_ratio = child_style
-                        .max_size()
-                        .maybe_resolve(constants.node_inner_size, |val, basis| tree.calc(val, basis))
-                        .maybe_add(box_sizing_adjustment)
-                        .or(child.max_size);
+                    let max_cross_ignoring_aspect_ratio = child.max_size.cross(constants.dir);
 
                     // EXACT PATCH 50: keep the ratio's automatic inline minimum
                     // for intrinsic measurement, but a column's final stretched
                     // width only obeys authored width bounds (Flexbox §9.4).
-                    let min_cross_size = if constants.is_column && child_style.min_size().width.is_auto() {
+                    let min_cross_size = if constants.is_column && child.min_width_is_auto {
                         None
                     } else {
                         child.min_size.cross(constants.dir)
@@ -408,7 +404,7 @@ pub(super) fn determine_used_cross_size(
                     let min_cross_size = Some(min_cross_size.unwrap_or(0.0).max(pb_sum.cross(constants.dir)));
                     let cross_size = (line_cross_size - child.margin.cross_axis_sum(constants.dir)).maybe_clamp(
                         min_cross_size,
-                        max_size_ignoring_aspect_ratio.cross(constants.dir),
+                        max_cross_ignoring_aspect_ratio,
                     );
                     // EXACT PATCH 49: compare before reversing inset and margin
                     // additions when the item's measured outer size fills the
@@ -421,7 +417,7 @@ pub(super) fn determine_used_cross_size(
                     {
                         hypothetical_cross.maybe_clamp(
                             min_cross_size,
-                            max_size_ignoring_aspect_ratio.cross(constants.dir),
+                            max_cross_ignoring_aspect_ratio,
                         )
                     } else {
                         cross_size

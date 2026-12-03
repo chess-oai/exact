@@ -74,15 +74,19 @@ struct HeaderShape: Equatable {
         /// A readout (LLP 1141.004 D1): an item nothing presses, whose
         /// custom view holds the element's own views (BarHostedIOS.swift).
         let hosted: Bool
-        /// The font UIKit draws a plain bar item's title in, which it does
-        /// not publish: the system font at 17 pt, medium in the 26 design and
-        /// bold under Bold Text (both measured on iOS 27,
-        /// `testTheUnsaidTitleFontIsUIKits`); regular before it, semibold
-        /// under Bold Text. A row its author left unsaid keeps this one's
-        /// size or weight; the kernel has stepped the weights it sends.
-        static func titleFont(bold: Bool) -> UIFont {
-            if #available(iOS 26.0, *), LinkedDesign.liquidGlass { return .systemFont(ofSize: 17, weight: bold ? .bold : .medium) }
-            return .systemFont(ofSize: 17, weight: bold ? .semibold : .regular)
+        /// The font UIKit draws a plain bar item's title in at `traits`, which
+        /// it does not publish: the system font at the body style's size, the
+        /// text size held between Large and extra-extra-large
+        /// (`TextEngine.inlineBarPointSize`); medium in the 26 design and bold
+        /// under Bold Text, as `testTheUnsaidTitleFontIsUIKits` reads them
+        /// from a laid-out bar; regular in the design before it, which no test
+        /// links, and semibold under Bold Text. A row its author left unsaid
+        /// keeps this one's size or weight; the kernel has stepped the weights
+        /// it sends.
+        static func titleFont(_ traits: UITraitCollection) -> UIFont {
+            let bold = traits.legibilityWeight == .bold, size = TextEngine.inlineBarPointSize(traits)
+            if #available(iOS 26.0, *), LinkedDesign.liquidGlass { return .systemFont(ofSize: size, weight: bold ? .bold : .medium) }
+            return .systemFont(ofSize: size, weight: bold ? .semibold : .regular)
         }
         init(_ button: NodeView, hosted: Bool = false) {
             var symbol: String?, text = "", ink: (NodeView, String)?
@@ -169,8 +173,12 @@ struct HeaderShape: Equatable {
             font = nil
             #else
             let rows = face?.rows.title ?? [:]
+            // At the page's traits, as the kernel's control text is (`controlTextChanged`): the batch a text size
+            // change sends is applied before UIKit gives the button its new traits, and a covered route's button is
+            // in no window to be given them
+            let traits = button.presenter?.session?.view?.traitCollection ?? button.traitCollection
             font = rows["font_size"] != nil || rows["font_weight"] != nil
-                ? ButtonConfigurationIOS.font(Self.titleFont(bold: button.traitCollection.legibilityWeight == .bold), rows: rows) : nil
+                ? ButtonConfigurationIOS.font(Self.titleFont(traits), rows: rows) : nil
             #endif
             // The platform's tint unless the author said otherwise (LLP
             // 1115.000 D2): a `color` written on the symbol, else on the title's

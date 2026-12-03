@@ -11,6 +11,13 @@ pub(super) type UrlOpener = Box<dyn Fn(&str) -> Result<(), String>>;
 pub(super) type FileViewer =
     Box<dyn Fn(&str, &str, Option<&[std::path::PathBuf; 3]>, &str) -> Result<(), String>>;
 
+/// A link that takes a press.
+pub(crate) struct PressLink {
+    pub(crate) owner: ViewId,
+    /// An inert or disabled link takes the press with no destination.
+    pub(crate) href: Option<String>,
+}
+
 impl<D: DataSource> Presenter<D> {
     /// Use the window's default browser, mail app or dialer for external links.
     pub fn set_url_opener(&mut self, open: impl Fn(&str) -> Result<(), String> + 'static) {
@@ -26,60 +33,141 @@ impl<D: DataSource> Presenter<D> {
         self.file_viewer = Some(Box::new(open));
     }
 
-    /// The target a press at `(x, y)` on `hit` follows: the link run under
-    /// the point in a painted paragraph, else the nearest `href` at or above
-    /// the hit node. A link or run that has its own `press` handler runs that
-    /// handler instead of following `href`, as on the web and Apple hosts.
-    pub(crate) fn link_at(&self, hit: ViewId, x: f32, y: f32) -> Option<String> {
+    /// The link under the point in a painted paragraph, else the nearest
+    /// `href` at or above the hit. A link's own handler takes precedence.
+    pub(crate) fn link_at(&self, hit: ViewId, point: Option<(f32, f32)>) -> Option<PressLink> {
         let kernel = self.host.kernel();
         let node = kernel.node(hit)?;
-        if node.node_type == NodeType::Text {
-            if let Some(run) = self.run_link_target(hit, x, y) {
-                return run;
-            }
+        if let Some(run) = point
+            .filter(|_| node.node_type == NodeType::Text)
+            .and_then(|(x, y)| self.run_link_target(hit, x, y))
+        {
+            return run;
         }
         let mut at = Some(hit);
         while let Some(id) = at {
             let node = kernel.node(id)?;
             if let Some(href) = node.props.link() {
-                return (!self
-                    .host
-                    .runner()
-                    .handlers_of(id)
-                    .contains(&EventKind::Press))
-                .then(|| href.to_string());
+                return self
+                    .unhandled_href(id, href)
+                    .map(|href| self.press_link(id, hit, href));
             }
             at = node.parent;
         }
         None
     }
 
+    /// A link activated directly by a key, bar item or accessibility action.
+    pub(super) fn link_on(&self, id: ViewId) -> Option<PressLink> {
+        let node = self.host.kernel().node(id)?;
+        let href = self.unhandled_href(id, node.props.link()?)?;
+        Some(self.press_link(id, id, href))
+    }
+
+    fn unhandled_href<'a>(&self, id: ViewId, href: &'a str) -> Option<&'a str> {
+        (!self
+            .host
+            .runner()
+            .handlers_of(id)
+            .contains(&EventKind::Press))
+        .then_some(href)
+    }
+
+    fn press_link(&self, owner: ViewId, hit: ViewId, href: &str) -> PressLink {
+        let kernel = self.host.kernel();
+        let disabled = std::iter::successors(kernel.node(hit), |node| {
+            node.parent.and_then(|parent| kernel.node(parent))
+        })
+        .any(|node| node.props.bool(PropId::Disabled) == Some(true));
+        let enabled = !disabled && !self.host.authored_visibility(hit).1;
+        PressLink {
+            owner,
+            href: enabled.then(|| href.to_owned()),
+        }
+    }
+
+    /// Whether the press reaches `target` before the link on its listener path.
+    pub(crate) fn link_listener(
+        &self,
+        hit: ViewId,
+        target: ViewId,
+        link: Option<&PressLink>,
+    ) -> bool {
+        let Some(link) = link else {
+            return true;
+        };
+        let kernel = self.host.kernel();
+        // A link run inside the hit paragraph takes the press at the paragraph.
+        if kernel
+            .node(link.owner)
+            .is_some_and(|node| node.node_type == NodeType::Text)
+            && self.is_inside(link.owner, hit)
+        {
+            return false;
+        }
+        let mut at = Some(hit);
+        while let Some(id) = at {
+            if id == link.owner {
+                return false;
+            }
+            if id == target {
+                return true;
+            }
+            at = kernel
+                .node(id)
+                .and_then(|node| self.kernel_listener_parent(&node));
+        }
+        true
+    }
+
+    /// The nearest `press` handler and the link to follow. A link with no
+    /// `press` of its own stops the press from reaching handlers above it on
+    /// the listener path.
+    pub(crate) fn press_targets(
+        &self,
+        hit: ViewId,
+        point: Option<(f32, f32)>,
+    ) -> (Option<ViewId>, Option<PressLink>) {
+        let link = self.link_at(hit, point);
+        let target = self
+            .handler_target(hit, EventKind::Press)
+            .filter(|&target| self.link_listener(hit, target, link.as_ref()));
+        (target, link)
+    }
+
+    pub(crate) fn follow_press_link(
+        &mut self,
+        from: ViewId,
+        link: PressLink,
+        now_ms: f64,
+    ) -> Option<ViewId> {
+        self.follow(from, &link.href?, now_ms);
+        Some(from)
+    }
+
     /// The glyph under a point in `id`'s painted paragraph, and its run's
     /// link: a Markdown run's own target, or an inline run's `href` (its
     /// leaf or an inline ancestor below the paragraph).
     pub(super) fn run_link(&self, id: ViewId, x: f32, y: f32) -> Option<String> {
-        self.run_link_target(id, x, y).flatten()
+        self.run_link_target(id, x, y).flatten()?.href
     }
 
-    fn run_link_target(&self, id: ViewId, x: f32, y: f32) -> Option<Option<String>> {
+    fn run_link_target(&self, id: ViewId, x: f32, y: f32) -> Option<Option<PressLink>> {
         let run = self.inline_run_at(id, x, y)?;
         let kernel = self.host.kernel();
         let node = kernel.node(id)?;
         if node.props.str(PropId::Markup) == Some("markdown") {
             let href = &self.paragraph(id)?.runs().get(run)?.href;
-            return (!href.is_empty()).then(|| Some(href.clone()));
+            return (!href.is_empty()).then(|| Some(self.press_link(id, id, href)));
         }
-        let mut at = node.text_leaves().get(run).copied();
+        let hit = *node.text_leaves().get(run)?;
+        let mut at = Some(hit);
         while let Some(leaf) = at.filter(|leaf| *leaf != id) {
             let leaf = kernel.node(leaf)?;
             if let Some(href) = leaf.props.link() {
                 return Some(
-                    (!self
-                        .host
-                        .runner()
-                        .handlers_of(leaf.id)
-                        .contains(&EventKind::Press))
-                    .then(|| href.to_string()),
+                    self.unhandled_href(leaf.id, href)
+                        .map(|href| self.press_link(leaf.id, hit, href)),
                 );
             }
             at = leaf.parent;
@@ -910,6 +998,171 @@ component App
         let plain = node_id(&p, "plain");
         p.tap(plain).unwrap();
         assert_eq!(status(&p), "depth 2 taps 2");
+    }
+
+    #[test]
+    fn a_link_takes_the_press_without_notifying_ancestors() {
+        let plan = crate::test_plan(
+            r#"component App
+  state outer = 0
+  state inner = 0
+  state destination = "https://example.com/before-focus"
+  action outside
+    outer = outer + 1
+  action inside
+    inner = inner + 1
+  action checked(v: bool)
+    inner = v ? 1 : 0
+  action moved(dx: number, dy: number)
+    inner = inner + dx
+  action focused
+    destination = "https://example.com/focused"
+  view
+    column
+      text "Actions" aria-actions="plain" testId="actions"
+      column press=outside -exact-press-opacity=0.5
+        link href="https://example.com/plain" id="plain" testId="plain" height=40 -exact-press-opacity=0.5
+          text "Plain"
+        text press=outside
+          text "Inline" href="https://example.com/inline" testId="inline"
+        text "[Markdown](https://example.com/markdown)" markup="markdown" press=outside testId="markdown"
+        link href="https://example.com/wrapped" height=40
+          column press=inside testId="wrapped" height=40 -exact-press-opacity=0.5
+            text "Inside"
+        column disabled=true
+          link href="https://example.com/disabled" testId="disabled" height=40
+            text "Disabled"
+        link href="https://example.com/checkbox"
+          input type="checkbox" change=checked testId="checkbox"
+        button "Button" testId="button" height=40
+        box pan=moved
+          link href=destination focus=focused testId="focused" height=40
+"#,
+        );
+        let mut results = Vec::new();
+        for (name, inputs, expected) in [
+            (
+                "plain",
+                &[
+                    "tap", "point", "finger", "mouse", "Enter", "access", "custom",
+                ][..],
+                (true, 0., 0.),
+            ),
+            (
+                "inline",
+                &["tap", "point", "finger", "mouse", "Enter"][..],
+                (true, 0., 0.),
+            ),
+            (
+                "markdown",
+                &["point", "finger", "mouse"][..],
+                (true, 0., 0.),
+            ),
+            (
+                "wrapped",
+                &["tap", "point", "finger", "mouse"][..],
+                (true, 0., 1.),
+            ),
+            (
+                "disabled",
+                &["tap", "point", "finger", "mouse", "Enter"][..],
+                (false, 0., 0.),
+            ),
+            ("checkbox", &["mouse"][..], (false, 0., 1.)),
+            ("button", &["tap", "point"][..], (false, 1., 0.)),
+            ("focused", &["mouse"][..], (true, 0., 0.)),
+        ] {
+            for &input in inputs {
+                let (mut p, error) = Presenter::boot_with_fixture_fonts(
+                    &plan,
+                    (),
+                    (400., 300.),
+                    1.,
+                    std::path::PathBuf::new(),
+                    PainterChoice::Cpu,
+                )
+                .unwrap();
+                assert!(error.is_none(), "{error:?}");
+                let node = |p: &Presenter<()>, id| {
+                    let k = p.host.kernel();
+                    k.node_by_key(k.find_by_test_id(id)[0]).unwrap().id
+                };
+                let id = node(&p, name);
+                let url = format!("https://example.com/{name}");
+                let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let seen = opened.clone();
+                p.set_url_opener(move |url| {
+                    seen.borrow_mut().push(url.to_owned());
+                    Ok(())
+                });
+                p.frame();
+                let (x, y) = match name {
+                    "inline" => p.inline_fragment_boxes(id)[0].1,
+                    "markdown" => link(&mut p, name, &url),
+                    _ => p.box_of(id).unwrap().center(),
+                };
+                match input {
+                    "tap" => {
+                        p.tap(id).unwrap();
+                    }
+                    "point" => {
+                        p.press_at(x, y, 0.);
+                    }
+                    "finger" | "mouse" => {
+                        p.agent_finger(input == "finger");
+                        p.pointer_down(x, y, 0.).unwrap();
+                        if name == "focused" {
+                            assert_ne!(p.focus, Some(id));
+                        }
+                        p.pointer_up(x, y, 10.).unwrap();
+                    }
+                    "Enter" => {
+                        p.set_focus(Some(id), 0.);
+                        p.key_down("Enter", 10.);
+                    }
+                    "access" | "custom" => {
+                        p.reader_access(1.0, false).unwrap();
+                        let view = if input == "custom" {
+                            node(&p, "actions")
+                        } else {
+                            id
+                        };
+                        let access = p
+                            .access_told()
+                            .iter()
+                            .find(|n| n.view == view)
+                            .unwrap_or_else(|| {
+                                panic!("{name} via {input}: view {view} is not exposed")
+                            })
+                            .id;
+                        assert!(if input == "custom" {
+                            p.access_custom_action(access, id, 0.)
+                        } else {
+                            p.access_act(access, super::super::access::act::CLICK, 0., 0.)
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                let opened = opened.borrow();
+                let want: &[_] = if expected.0 {
+                    std::slice::from_ref(&url)
+                } else {
+                    &[]
+                };
+                let run = p.host.runner();
+                if opened.as_slice() != want
+                    || run.slot("outer") != Some(&exact_plan::Value::Number(expected.1))
+                    || run.slot("inner") != Some(&exact_plan::Value::Number(expected.2))
+                {
+                    results.push(format!(
+                        "{name} via {input}: opened {opened:?}, outer {:?}, inner {:?}",
+                        run.slot("outer"),
+                        run.slot("inner"),
+                    ));
+                }
+            }
+        }
+        assert!(results.is_empty(), "{}", results.join("\n"));
     }
 
     #[test]

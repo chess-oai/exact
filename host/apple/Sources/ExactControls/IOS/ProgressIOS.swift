@@ -30,7 +30,7 @@ extension ControlHost {
             spinners.removeValue(forKey: id)?.removeFromSuperview()
         }
         for owner in owners {
-            let spinner = spinners[owner.id] ?? {
+            let spinner = spinners[owner.id] as? SpinnerIOS ?? {
                 let made = SpinnerIOS(style: .medium)
                 made.owner = owner
                 // Stopped, it still shows its frame: the agent's still one.
@@ -43,22 +43,18 @@ extension ControlHost {
             if spinner.superview !== mount { mount.addSubview(spinner) }
             let box = owner.contentBox()
             assign(spinner, \.style, min(box.width, box.height) >= Self.largeSide ? .large : .medium)
-            if let readout = owner.barReadout {
+            if let readout = owner.barReadout, let stand = readout.superview as? HoldsBarReadout {
                 // In a readout the bar hosts, what it leaves unsaid is the bar's (LLP 1141.004 D3): its own
-                // `color`, else the nearest `accent-color` written on it or within the readout (`AccentColor`
-                // the design's accent, else its window's tint; `auto` UIKit's), else UIKit's own colour. An
-                // accent from above the readout does not reach it.
+                // `color`, else the nearest `accent-color` written on it or within the readout (`auto`
+                // UIKit's), else UIKit's own colour. The accent is UIKit's tint at its share, as a `color`
+                // that names the tint is: UIKit resolves it by the spinner's tint and greys it behind an
+                // alert. That tint is the written accent where it is a colour, else the bar's, and it is the
+                // spinner's own: the node views between it and the bar carry an accent from above the
+                // readout, which does not reach it.
                 let writer = owner.authoredLine.prefix { $0 !== readout }.first { $0.wrote("accent_color") }
                     ?? (readout.wrote("accent_color") ? readout : nil)
-                assign(spinner, \.tintColor, nil)
-                let accent = writer.flatMap { w -> UIColor? in
-                    guard let share = w.style["accent_color"]?.tintAlpha else { return w.authoredAccentTint }
-                    let tint = ThemeRoles.color("AccentColor", in: spinner) ?? spinner.window?.tintColor ?? SystemColor.appTint
-                    // `Highlight` is a share of the tint
-                    return share < 1 ? tint?.withAlphaComponent(share) : tint
-                }
-                let color = owner.ownUIColor("text_color") ?? accent
-                assign(spinner, \.color, color ?? Self.platformInk)
+                spinner.ownTint = writer?.authoredAccentTint ?? stand.barTint
+                assign(spinner, \.color, owner.ownUIColor("text_color") ?? writer?.accentUIColor() ?? Self.platformInk)
                 place(spinner, of: owner, held: held, box: box)
                 continue
             }
@@ -76,7 +72,7 @@ extension ControlHost {
             // The spinner's own tint is the accent at or above that one (`ownAccent`), whose view its own need
             // not be beneath (a sheet's or a menu's logical parent), and its colour UIKit's tint at that
             // accent's share, which UIKit draws and dims
-            assign(spinner, \.tintColor, above?.ownAccent)
+            spinner.ownTint = above?.ownAccent
             let kept = above.map { SystemColor.tint($0.style["accent_color"]?.tintAlpha ?? 1) }
             let accent = (written ? owner.accentUIColor() : nil) ?? kept ?? ThemeRoles.color("AccentColor", in: spinner)
             assign(spinner, \.color, own ?? accent ?? Self.platformInk)
@@ -192,6 +188,9 @@ final class ProgressBarIOS: UIProgressView {
 /// UIKit's activity indicator, given that drag as the bar is.
 final class SpinnerIOS: UIActivityIndicatorView {
     weak var owner: NodeView?
+    /// The tint given as the spinner's own, written when it changes. `tintColor` cannot say whether
+    /// it holds one: with none it answers the tint the spinner inherits.
+    var ownTint: UIColor? { didSet { if ownTint != oldValue { tintColor = ownTint } } }
     #if os(iOS)
     override var accessibilityDragSourceDescriptors: [UIAccessibilityLocationDescriptor]? {
         get { super.accessibilityDragSourceDescriptors ?? owner?.presenter?.dragOut?.descriptors(of: self, isElement: true) }

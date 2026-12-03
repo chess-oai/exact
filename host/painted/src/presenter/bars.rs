@@ -416,24 +416,6 @@ impl<D: DataSource> Presenter<D> {
             .map_or(TitleOpacity::OPAQUE, |r| self.route_title_opacity(r))
     }
 
-    /// The nearest node at or above a bar item's node that hears `press`, as
-    /// `handler_target` finds it in the page. The bar shows the node, so the
-    /// page's hit regions and the header the bar lifts out do not decide.
-    fn bar_listener(&self, id: ViewId) -> Option<ViewId> {
-        let kernel = self.host.kernel();
-        let mut at = Some(id);
-        while let Some(n) = at {
-            if kernel.node(n)?.props.bool(PropId::Disabled) == Some(true) {
-                return None;
-            }
-            if (self.host.runner().handlers_of(n)).contains(&EventKind::Press) {
-                return Some(n);
-            }
-            at = self.listener_parent(kernel, n);
-        }
-        None
-    }
-
     /// A header's button as the top bar shows it.
     fn bar_button(&self, id: ViewId, dark: bool) -> Option<Button> {
         let kernel = self.host.kernel();
@@ -1198,30 +1180,11 @@ impl<D: DataSource> Presenter<D> {
                     self.invoke(node, now_ms, true);
                     return;
                 }
-                // A link with its own `press` runs that handler instead of following `href`,
-                // matching the web and Apple hosts; a link without its own `press` notifies an
-                // enclosing listener first and then follows `href` (LLP 1141.004 D1).
-                let kernel = self.host.kernel();
-                let own_press = self
-                    .host
-                    .runner()
-                    .handlers_of(node)
-                    .contains(&EventKind::Press);
-                let href = (!own_press)
-                    .then(|| {
-                        kernel
-                            .node(node)
-                            .and_then(|n| n.props.link().map(str::to_owned))
-                    })
-                    .flatten()
-                    .filter(|_| !self.host.authored_visibility(node).1);
-                match (href, self.bar_listener(node)) {
-                    (Some(href), None) => self.follow(node, &href, now_ms),
-                    (Some(href), Some(target)) => {
-                        self.press_then_follow(target, now_ms, true);
-                        self.follow(node, &href, now_ms);
-                    }
-                    (None, _) => self.activate(node, now_ms),
+                // A handlerless link takes the item's press (LLP 1141.004 D1).
+                if let Some(link) = self.link_on(node) {
+                    self.follow_press_link(node, link, now_ms);
+                } else {
+                    self.activate(node, now_ms);
                 }
             }
             What::Tab(node) => {

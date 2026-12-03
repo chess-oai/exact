@@ -1370,7 +1370,7 @@ package final class NodeView: UIView, UITextViewDelegate, UITextFieldDelegate, U
         drewFallbackText = false
         repaintThrough(); syncDrawnRange()
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        if !cssVisibilityHidden, Capture.capturing, kind == "canvas", let picture = canvases?.picture(of: self) {
+        if !cssVisibilityHidden, Capture.drawsCanvases, kind == "canvas", let picture = canvases?.picture(of: self) {
             // A canvas nested under a canvas painted through its surface: its
             // picture into the ancestor's capture (LLP 1014); its own Metal
             // layer is not seen there.

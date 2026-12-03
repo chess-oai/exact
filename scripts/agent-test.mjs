@@ -477,9 +477,6 @@ export function driveNotes(s, { host, storage, origins = [] }) {
       const menu = paintedMenu((await bounded(s.tree(), 3000))?.nodes, reply.tapped);
       if (menu) note('menu', `the tap opened the popover \`${menu}\` as the agent paints it, in the page; the app presents it as UIKit's pull-down menu, which a drive shows under --touch platform`);
     }
-    // The tap is sent inside the app; a person's click goes through the window server, which may take one under a Mac
-    // window's title bar as a drag of the window (expo/exact#2340).
-    if (op === 'tap' && reply?.windowDrag) note('window-drag', 'the tap pressed a node under the window\'s title bar, in the region AppKit gives the window server to move the window by: a person\'s click there may move the window and reach no node. Without a toolbar the title bar is the window\'s; a title row of the page\'s own is "display_override": ["window-controls-overlay"] in app.json (docs/contract-grammar.md, the title-bar area)');
     // A system sheet held for the agent is drawn by no host: a screenshot of it shows the app alone (euxy port).
     if (op === 'screenshot') {
       const ios = ['ios', 'host-ios'].includes(host), real = ios && s.carrier?.touch === 'platform';

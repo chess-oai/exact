@@ -155,7 +155,7 @@ extension NodeView {
     /// with no raster.
     var drawsPaint: Bool {
         if boxDrawn || (kind == "image" && symbolView == nil && raster != nil && imageLayer == nil) { return true }
-        if Capture.capturing && (kind == "canvas" || Capture.web[id] != nil) { return true }
+        if (Capture.drawsCanvases && kind == "canvas") || (Capture.capturing && Capture.web[id] != nil) { return true }
         return isParagraph && !canRasterText
     }
 
@@ -586,7 +586,7 @@ extension NodeView {
         // Sublayers sit above a backing store. A shaped fill must draw with
         // content painted there, or it covers the image or text.
         let paintsContent = (kind == "image" && symbolView == nil && raster != nil) || (isParagraph && !canRasterText)
-            || (Capture.capturing && (kind == "canvas" || Capture.web[id] != nil))
+            || (Capture.drawsCanvases && kind == "canvas") || (Capture.capturing && Capture.web[id] != nil)
         boxDrawn = !away && ((shapedRadii && paintsContent) || patterned || !((oneBorder || edges) && (oneRadius || shapedRadii) && (shape == nil || continuous)) || gradientDraws || backgroundClip != "border-box") && (fill != nil || gradient || anyBorder)
         let onLayer = !boxDrawn
         var corners: CACornerMask = []

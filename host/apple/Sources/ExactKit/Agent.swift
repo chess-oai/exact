@@ -117,6 +117,10 @@ public final class Agent {
     #if os(macOS)
     /// The window that received down owns every phase, even without a target id.
     var contactWindow: NSWindow?
+    #if EXACT_INSPECT
+    /// The contact went down where a person's drag moves the window (`TitleBarAreaMac.windowServerMoves`).
+    var contactMovesWindow = false
+    #endif
     /// The held contact's event time, seconds on `systemUptime`'s clock.
     var contactClock: Double = 0
     /// The modifiers held through the contact: its `down`'s, until a

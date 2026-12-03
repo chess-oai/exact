@@ -125,5 +125,30 @@ final class DatesMacTests: XCTestCase {
         XCTAssertEqual(values.count, 2, "the next acceptance reports once too")
         XCTAssertTrue(field.empty)
     }
+
+    /// What a hatch sets on the picker holds through a batch that writes none of it, here an ancestor's accent.
+    /// The author's own `min`, `max` and `disabled` still replace it (LLP 1115: what the author writes wins).
+    func testAHatchsBoundsAndEnabledStateSurviveAnAncestorsAccentAndYieldToTheAuthor() throws {
+        let (p, field) = try fixture("date")
+        let day = { (text: String) in try XCTUnwrap(DateValue.parse("date", text)) }
+        field.minDate = try day("2026-01-10")
+        field.maxDate = try day("2026-12-20")
+        field.isEnabled = false
+        // The picker inherits the accent, so the batch restyles it too.
+        let orange: [String: Any] = ["accent_color": [255, 149, 0, 255]]
+        p.apply(wireBatch([["op": "style", "id": 1, "style": orange], ["op": "style", "id": 2, "style": orange]]))
+        XCTAssertEqual(field.minDate, try day("2026-01-10"))
+        XCTAssertEqual(field.maxDate, try day("2026-12-20"))
+        XCTAssertFalse(field.isEnabled)
+        XCTAssertFalse(field.isAccessibilityEnabled())
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["min": "2026-03-01", "disabled": "true"]]]))
+        XCTAssertEqual(field.minDate, try day("2026-03-01"), "an authored minimum replaces the hatch's")
+        XCTAssertEqual(field.maxDate, try day("2026-12-20"), "and leaves the maximum, which it did not write")
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["max": "2026-06-30"], "clear": ["min", "disabled"]]]))
+        XCTAssertNil(field.minDate, "removing the authored minimum clears it")
+        XCTAssertEqual(field.maxDate, try day("2026-06-30"))
+        XCTAssertTrue(field.isEnabled, "the author's change to `disabled` decides it again")
+        XCTAssertTrue(field.isAccessibilityEnabled())
+    }
 }
 #endif

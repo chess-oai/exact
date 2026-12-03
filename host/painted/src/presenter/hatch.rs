@@ -514,7 +514,7 @@ impl<D: DataSource> Presenter<D> {
                 if !self.toggle_control(id, now) {
                     if let Some(invoker) = self.top_invoker(id).filter(|_| self.has_windows()) {
                         self.invoke(invoker, now, false);
-                    } else if let Some(target) = self.handler_target(id, EventKind::Press) {
+                    } else if let Some(target) = self.press_targets(id, None).0 {
                         self.press_then_follow(target, now, false);
                     }
                 }

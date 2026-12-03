@@ -49,11 +49,16 @@ fn adjacent_links_are_hit_in_an_accepted_region() {
         let x = x + dx / 2.625;
         let hit = id(&p, target);
         assert_eq!(p.hit(x, y), Some(hit));
-        assert_eq!(p.link_at(hit, x, y), Some(format!("/{target}")));
+        assert_eq!(
+            p.link_at(hit, Some((x, y))).and_then(|link| link.href),
+            Some(format!("/{target}"))
+        );
     }
     let (x, y, w) = glyph(&mut p, "markdown", 0);
     assert_eq!(
-        p.link_at(id(&p, "markdown"), x + w / 2., y).as_deref(),
+        p.link_at(id(&p, "markdown"), Some((x + w / 2., y)))
+            .and_then(|link| link.href)
+            .as_deref(),
         Some("/first")
     );
 }

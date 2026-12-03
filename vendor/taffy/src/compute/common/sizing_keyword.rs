@@ -313,6 +313,7 @@ pub(crate) fn keyword_bounds(
 /// re-enter, and in an axis with a keyword bound it reads its length bound as unset too: the
 /// content size there is what the keyword measures (CSS Sizing 3 §5.1 sizes content without
 /// the box's own bounds), and whoever reads it applies the bounds.
+#[inline]
 pub(crate) fn own_keyword_bounds(
     tree: &mut impl LayoutPartialTree,
     node: NodeId,
@@ -357,6 +358,17 @@ impl OwnKeywordBounds {
     /// No keyword bound.
     pub(crate) const NONE: Self =
         Self { min: Size::NONE, max: Size::NONE, unset: Size { width: false, height: false } };
+
+    /// Whether the box has no keyword bounds (so `own_keyword_bounds` is independent of `known_dimensions`).
+    #[inline(always)]
+    pub(crate) fn is_none(&self) -> bool {
+        self.min.width.is_none()
+            && self.min.height.is_none()
+            && self.max.width.is_none()
+            && self.max.height.is_none()
+            && !self.unset.width
+            && !self.unset.height
+    }
 
     /// The minimum, given the resolved lengths.
     pub(crate) fn min(&self, lengths: Size<Option<f32>>) -> Size<Option<f32>> {

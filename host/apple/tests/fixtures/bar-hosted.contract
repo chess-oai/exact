@@ -5,8 +5,8 @@
 // on History, a native button whose `color` is its item's tint, and a filled
 // button of one text, UIKit's own item, beside a native button `visibility`
 // hides; on About, a link `visibility` hides until Show link and from Hide
-// link, a readout that says no scheme, in a box written `color-scheme="dark"`,
-// and a readout that writes its own. Show Updating brings in a readout of a
+// link, a link to a fragment, a readout that says no scheme, in a box written
+// `color-scheme="dark"`, and a readout that writes its own. Show Updating brings in a readout of a
 // spinner and its words while the bar is on screen, as a refresh does.
 routes nav
   home "/"
@@ -67,6 +67,8 @@ component BarHosted
                 text "Hidden"
             if e.name == "about"
               link href="/" visibility=(linkHidden ? "hidden" : "visible") aria-label="Home" testId="hidden-link"
+                image "symbol:info" width=20 height=20
+              link href="#details" aria-label="Details" testId="details-link"
                 image "symbol:info" width=20 height=20
               box color-scheme="dark"
                 row role="status" testId="unsaid-scheme"

@@ -26,6 +26,10 @@ package enum Capture {
     /// Guest pictures when this turn chooses arm snapshots; their remote
     /// platform views are hidden while the nodes draw these (LLP 1020 D4/D6).
     nonisolated(unsafe) static var web: [UInt32: ExactWebImage] = [:]
+    /// An agent's screenshot shows each GPU canvas in a layer where its Metal
+    /// layer is. In every other capture the canvas's node draws its readback.
+    nonisolated(unsafe) static var canvasesLayered = false
+    static var drawsCanvases: Bool { capturing && !canvasesLayered }
     /// EXACT_CAPTURE=cpu: the Core Graphics capture even where Metal is
     /// present — the measure's baseline, and the fixture's oracle.
     package static let cpu = ProcessInfo.processInfo.environment["EXACT_CAPTURE"] == "cpu"

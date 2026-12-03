@@ -452,6 +452,8 @@ package final class TextSelection {
     /// The paragraph the last press landed in: its release follows a link there.
     private weak var pressed: NodeView?
     private var clickOrigin: NSPoint?
+    /// The press in `window` ends: its release follows no link.
+    func endPress(in window: NSWindow?) { if pressed?.window === window { pressed = nil } }
     func begin(_ node: NodeView, event: NSEvent) {
         requested = nil
         pressed = node

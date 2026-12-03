@@ -29,15 +29,15 @@ internal object Later {
 
     /** Keeps [record] and arms its alarm at [at], epoch milliseconds; a tag's earlier one is replaced. */
     fun schedule(app: Context, record: JSONObject, at: Long) {
-        record.put("at", at)
-        kept(app).edit().putString(record.getString("identifier"), record.toString()).apply()
-        arm(app, record)
+        val identifier = record.getString("identifier")
+        kept(app).edit().putString(identifier, record.put("at", at).toString()).apply()
+        arm(app, identifier, at)
     }
 
-    private fun arm(app: Context, record: JSONObject) {
+    private fun arm(app: Context, identifier: String, at: Long) {
         val alarms = app.getSystemService(AlarmManager::class.java) ?: return
-        val pending = fire(app, record.getString("identifier"), PendingIntent.FLAG_UPDATE_CURRENT) ?: return
-        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, record.getLong("at"), pending)
+        val pending = fire(app, identifier, PendingIntent.FLAG_UPDATE_CURRENT) ?: return
+        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
     }
 
     /** Cancels the post kept for [identifier], if any. */
@@ -51,19 +51,25 @@ internal object Later {
 
     /** Arms every kept post again; one whose time passed while nothing could fire it is posted now. */
     fun rearm(app: Context) {
-        for ((identifier, text) in kept(app).all) {
-            val record = (text as? String)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: continue
-            if (record.getLong("at") <= System.currentTimeMillis()) due(app, identifier) else arm(app, record)
-        }
+        for (identifier in kept(app).all.keys) settle(app, identifier)
     }
 
-    /** The post kept for [identifier] is due: posted, and no longer kept. A post the platform refuses (the person
-     * turned notifications off meanwhile) is dropped, as the platform drops it. */
-    fun due(app: Context, identifier: String) {
-        val text = kept(app).getString(identifier, null) ?: return
+    /** Posts the post kept for [identifier] if its time has come, and arms its alarm if not.
+     *
+     * An alarm's broadcast can arrive before that time: it was sent for a schedule the tag has since replaced with a
+     * later one (cancelling a `PendingIntent` does not recall a broadcast already sent), or the clock was set back
+     * after the post's own alarm sent it, and that alarm does not fire twice.
+     *
+     * A posted post is no longer kept. One the platform refuses (the person turned notifications off meanwhile) is
+     * dropped, as the platform drops it, and so is one whose record cannot be read. */
+    fun settle(app: Context, identifier: String) {
+        // A record without its time cannot be read either.
+        val record = runCatching { JSONObject(kept(app).getString(identifier, null) ?: return).also { it.getLong("at") } }
+        val at = record.getOrNull()?.getLong("at") ?: 0
+        if (at > System.currentTimeMillis()) return arm(app, identifier, at)
         kept(app).edit().remove(identifier).apply()
         try {
-            NotificationsModule.post(app, JSONObject(text))
+            NotificationsModule.post(app, record.getOrThrow())
         } catch (e: Exception) {
             Log.w("exact", "notifications: a post for later was not shown: $e")
         }
@@ -73,7 +79,7 @@ internal object Later {
 /** A kept post's alarm fired. */
 class PostReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        intent.getStringExtra("identifier")?.let { Later.due(context.applicationContext, it) }
+        intent.getStringExtra("identifier")?.let { Later.settle(context.applicationContext, it) }
     }
 }
 

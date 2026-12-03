@@ -1,6 +1,6 @@
 //! Pointer focus, canvas action ownership, and restored contact routing.
 use super::{ControlBinding, DataSource, Presenter, Value};
-use exact_kernel::{ControlKind, NodeType, PropId, ViewId};
+use exact_kernel::{ControlKind, NodeRef, NodeType, PropId, ViewId};
 use exact_plan::EventKind;
 use exact_runner::Event;
 use serde_json::json;
@@ -669,6 +669,12 @@ impl<D: DataSource> Presenter<D> {
             .or_else(|| self.display.parent(kernel, id))
     }
 
+    /// The next node a captured click bubbles to from `node`: a `portal`
+    /// mover's declaration parent, else its kernel parent, hidden or not.
+    pub(crate) fn kernel_listener_parent(&self, node: &NodeRef<'_>) -> Option<ViewId> {
+        (self.host.runner().declared_parent(node.id)).or(node.parent)
+    }
+
     /// Whether `id` is in a hidden `portal` mover's subtree: live, and
     /// shown nowhere (LLP 1013.002 D5).
     pub(crate) fn in_hidden_mover(&self, id: ViewId) -> bool {
@@ -721,31 +727,17 @@ impl<D: DataSource> Presenter<D> {
     /// What a press at or above `id` shows on (LLP 1061 D2, LLP 1121 D8):
     /// the nearest node with a `press` handler or a link's `href`, as CSS's
     /// `:active` holds on a pressed link.
-    pub(crate) fn press_target(&self, id: ViewId) -> Option<ViewId> {
+    pub(crate) fn press_target(&self, id: ViewId, point: (f32, f32)) -> Option<ViewId> {
         if self.brush.region_blocks_action(id) || self.host.route_visibility(id).1 {
             return None;
         }
-        let kernel = self.host.kernel();
-        let mut at = Some(id);
-        while let Some(n) = at {
-            let node = kernel.node(n)?;
-            if node.props.bool(PropId::Disabled) == Some(true) {
-                return None;
-            }
-            // A link run in a paragraph is no box to press (`lower-state-target`).
-            let link = node.node_type != NodeType::Text && node.props.link().is_some();
-            if link
-                || self
-                    .host
-                    .runner()
-                    .handlers_of(n)
-                    .contains(&EventKind::Press)
-            {
-                return Some(n);
-            }
-            at = self.listener_parent(kernel, n);
-        }
-        None
+        let (target, link) = self.press_targets(id, Some(point));
+        target.or_else(|| {
+            let link = link?;
+            // A link run has no box of its own to show pressed.
+            let node = self.host.kernel().node(link.owner)?;
+            (link.href.is_some() && node.node_type != NodeType::Text).then_some(node.id)
+        })
     }
 
     /// A captured mouse click follows kernel ancestry through nodes hidden
@@ -773,7 +765,7 @@ impl<D: DataSource> Presenter<D> {
             {
                 return Some(id);
             }
-            at = (self.host.runner().declared_parent(id)).or(node.parent);
+            at = self.kernel_listener_parent(&node);
         }
         None
     }
@@ -898,6 +890,10 @@ impl<D: DataSource> Presenter<D> {
         if let Some(picture) = click.filter(|id| self.brush.region_blocks_action(*id)) {
             return self.retained_press(picture, now_ms);
         }
+        let click = click.filter(|&target| {
+            let link = self.link_at(hit, Some((x, y)));
+            self.link_listener(hit, target, link.as_ref())
+        });
         // A popover's invoker, or a dialog's button: the top layer's, where
         // a shell presents one (`presenter/top.rs`); else refused.
         if let Some(invoker) = self.top_invoker(hit) {
@@ -950,26 +946,19 @@ impl<D: DataSource> Presenter<D> {
         if control {
             return Some(hit);
         }
-        // A link under the press is followed after the press's own handler,
-        // as a click's default action follows its listeners (LLP 1038 §7).
-        let link = self.link_at(hit, x, y);
-        let target = if mouse_click {
-            click
+        let (target, link) = if mouse_click {
+            (click, self.link_at(hit, Some((x, y))))
         } else {
-            self.handler_target(hit, EventKind::Press)
+            self.press_targets(hit, Some((x, y)))
         };
-        let Some(target) = target else {
-            if let Some(href) = link {
-                self.follow(hit, &href, now_ms);
-                return Some(hit);
-            }
-            return self.surface_pointer(hit, x, y, now_ms);
-        };
-        self.press_then_follow(target, now_ms, true);
-        if let Some(href) = link {
-            self.follow(hit, &href, now_ms);
+        if let Some(target) = target {
+            self.press_then_follow(target, now_ms, true);
         }
-        Some(target)
+        if let Some(link) = link {
+            let followed = self.follow_press_link(hit, link, now_ms);
+            return target.or(followed);
+        }
+        target.or_else(|| self.surface_pointer(hit, x, y, now_ms))
     }
 
     /// A press moves focus to the nearest focusable node at or above `hit`,

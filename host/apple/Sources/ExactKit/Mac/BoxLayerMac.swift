@@ -79,6 +79,10 @@ extension NodeView {
         return corners
     }
 
+    private static let borderWidthKeys = ["border_width_top", "border_width_right", "border_width_bottom", "border_width_left"]
+    private static let borderColorKeys = ["border_color_top", "border_color_right", "border_color_bottom", "border_color_left"]
+    private static let borderStyleKeys = ["border_style_top", "border_style_right", "border_style_bottom", "border_style_left"]
+
     private var boxPlan: BoxPlan {
         var p = BoxPlan()
         // Most nodes paint nothing and clip nothing: nothing to read.
@@ -88,11 +92,21 @@ extension NodeView {
         // In a sheet, the window's background is the sheet's own ground, which AppKit draws (SheetsMac.swift).
         p.fill = materialContent != nil || standsOnSheetGround || standsOnSplitGround || standsOnPanelGround ? nil : (cgColor("background_color") ?? fieldGround).flatMap { $0.alpha > 0 ? $0 : nil }
         let uniform = number("border_width")
-        let sides = ["top", "right", "bottom", "left"]
-        p.widths = sides.map { number("border_width_" + $0, uniform) }
-        if p.widths.contains(where: { $0 > 0 }) {
-            let top = cgColor("border_color_top")
-            p.colors = sides.map { side in cgColor("border_color_" + side) ?? top ?? CGColor(gray: 0, alpha: 0) }
+        let w0 = devicePixels(number(Self.borderWidthKeys[0], uniform))
+        let w1 = devicePixels(number(Self.borderWidthKeys[1], uniform))
+        let w2 = devicePixels(number(Self.borderWidthKeys[2], uniform))
+        let w3 = devicePixels(number(Self.borderWidthKeys[3], uniform))
+        p.widths = [w0, w1, w2, w3]
+        let anyBorder = w0 > 0 || w1 > 0 || w2 > 0 || w3 > 0
+        if anyBorder {
+            let top = cgColor(Self.borderColorKeys[0])
+            let fallback = top ?? CGColor(gray: 0, alpha: 0)
+            p.colors = [
+                fallback,
+                cgColor(Self.borderColorKeys[1]) ?? fallback,
+                cgColor(Self.borderColorKeys[2]) ?? fallback,
+                cgColor(Self.borderColorKeys[3]) ?? fallback,
+            ]
         } else {
             p.colors = Array(repeating: CGColor(gray: 0, alpha: 0), count: 4)
         }
@@ -104,7 +118,8 @@ extension NodeView {
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 ring = NSColor.keyboardFocusIndicatorColor.withAlphaComponent(1).cgColor
             }
-            p.widths = p.widths.map { max($0, 2) }
+            let minRing = devicePixels(2)
+            p.widths = p.widths.map { max($0, minRing) }
             p.colors = Array(repeating: ring, count: 4)
         }
         let width = p.widths[0]
@@ -130,7 +145,10 @@ extension NodeView {
         // Square sides in one colour that differ only in width (a row's
         // `border-bottom` separator) are rectangles of one shape layer.
         let drawn = p.widths.indices.filter { p.widths[$0] > 0 }
-        let patterned = drawn.contains { ["dotted", "dashed"].contains(style["border_style_" + sides[$0]]?.string ?? "solid") }
+        let patterned = drawn.contains {
+            let s = style[Self.borderStyleKeys[$0]]?.string
+            return s == "dotted" || s == "dashed"
+        }
         p.sideColor = drawn.first.map { p.colors[$0] }
         p.edges = !patterned && !p.oneBorder && !p.own && radii.allSatisfy { $0 == 0 } && drawn.allSatisfy { p.colors[$0] == p.sideColor }
         // A layout transition's size shows the surface on its own layer.
@@ -169,11 +187,13 @@ extension NodeView {
     /// uniform border following the curve, the radius clipping children
     /// only where the overflow clips.
     package func applyBoxLayer() {
-        defer { syncEllipticalClip(); syncScrollCorner(); applyColorRanges() }
+        var plan: BoxPlan?
+        defer { syncEllipticalClip(); syncScrollCorner(plan: plan); applyColorRanges() }
         // The extension first, so the picture paints where it now goes (LLP 1123 D13, `ExtensionMac.swift`)
         updateExtension()
         guard layerBoxEligible else { applyClipOnly(); return }
         let p = boxPlan
+        plan = p
         applyBoxLayer(p)
         // An image's answer also depends on its pixels' layer, set at paint.
         layerPaintCache = kind == "image" ? nil : hasBoxPaint && p.drawn
@@ -227,7 +247,7 @@ extension NodeView {
             if f.cornerCurve != p.curve { f.cornerCurve = p.curve }
         } else if let f = boxFill { f.removeFromSuperlayer(); boxFill = nil }
         let cornerRadius = p.oneRadius ? p.radius : 0
-        let ownWidth = p.own && !p.partialCorners && border != nil ? devicePixels(p.widths[0]) : 0
+        let ownWidth = p.own && !p.partialCorners && border != nil ? p.widths[0] : 0
         if layer.borderWidth != ownWidth { layer.borderWidth = ownWidth }
         if ownWidth > 0, layer.borderColor != border { layer.borderColor = border }
         guard let border, !p.own || p.partialCorners else { boxBorder?.removeFromSuperlayer(); boxBorder = nil; return }
@@ -237,7 +257,7 @@ extension NodeView {
         if b.superlayer !== layer { if p.own { layer.addSublayer(b) } else { insertBoxSublayer(b) } }
         if b.frame != bounds { b.frame = bounds }
         if let shape = b as? CAShapeLayer, p.partialCorners {
-            let width = devicePixels(p.widths[0]), cornerShape = CornerShape(style["corner_shape"])
+            let width = p.widths[0], cornerShape = CornerShape(style["corner_shape"])
             let outerRadii = cornerSizes(in: bounds)
             let inner = CGRect(x: bounds.minX + width, y: bounds.minY + width,
                 width: max(0, bounds.width - 2 * width), height: max(0, bounds.height - 2 * width))
@@ -253,7 +273,7 @@ extension NodeView {
             let (w, h) = (bounds.width, bounds.height)
             let path = CGMutablePath()
             // The layer is flipped as the view is: y grows down.
-            let d = p.widths.map(devicePixels)
+            let d = p.widths
             for rect in [CGRect(x: 0, y: 0, width: w, height: d[0]),
                          CGRect(x: w - d[1], y: 0, width: d[1], height: h),
                          CGRect(x: 0, y: h - d[2], width: w, height: d[2]),
@@ -267,7 +287,7 @@ extension NodeView {
         if b.cornerRadius != cornerRadius { b.cornerRadius = cornerRadius }
         if b.maskedCorners != p.corners { b.maskedCorners = p.corners }
         if b.cornerCurve != p.curve { b.cornerCurve = p.curve }
-        if b.borderWidth != devicePixels(p.widths[0]) { b.borderWidth = devicePixels(p.widths[0]) }
+        if b.borderWidth != p.widths[0] { b.borderWidth = p.widths[0] }
         if b.borderColor != border { b.borderColor = border }
     }
 
@@ -279,15 +299,17 @@ extension NodeView {
     /// padding edge (`ChainingScrollView.clip(toPaddingEdge:inset:)`), so a translucent border shows the box's ground
     /// and not the children. The scroll view stays the node's own subview, at the border box. A layout transition's
     /// surface masks the scroll view itself until it ends (`Surface.swift`).
-    func syncScrollCorner() {
+    func syncScrollCorner() { syncScrollCorner(plan: nil) }
+
+    private func syncScrollCorner(plan: BoxPlan?) {
         guard let scroll else { return }
         var radius: CGFloat = 0, curve = CALayerCornerCurve.circular, widths: [CGFloat] = [0, 0, 0, 0], edge: CGPath?
         if materialView != nil, paintedMenuRadius != nil {
             radius = effectiveCornerSizes(in: bounds).first?.width ?? 0
         } else if NSEdgeInsetsEqual(reach, NSEdgeInsetsZero) {
-            let p = boxPlan
+            let p = plan ?? boxPlan
             let sizes = cornerSizes(in: bounds)
-            let borderWidths = p.widths.map(devicePixels)
+            let borderWidths = p.widths
             if borderWidths.contains(where: { $0 > 0 }) {
                 widths = borderWidths
                 let inner = CGRect(x: widths[3], y: widths[0], width: max(0, bounds.width - widths[1] - widths[3]),

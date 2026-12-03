@@ -865,6 +865,17 @@ extension Presenter {
         for view in views.values where view.pressed { view.pressed = false }
     }
 
+    /// The presses in `window` end, and the mouse's release fires nothing.
+    func endPresses(in window: NSWindow?) {
+        if mouseChain.bubbledPress?.source?.window === window { mouseChain.bubbledPress?.cancel() }
+        selection.endPress(in: window)
+        for view in views.values where view.window === window {
+            if view.pressed { view.pressed = false }
+            view.svgPressed = nil
+            view.inlinePressed = nil
+        }
+    }
+
 }
 extension NodeView {
     /// AppKit sends the held button's drags and up only to the view it went

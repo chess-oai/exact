@@ -227,7 +227,7 @@ final class BarFaceIOSTests: XCTestCase {
         XCTAssertTrue(shape[0].ownGlass)
         let items = p.navigationHost.barItems(shape, RouteController(header)).filter { $0.title != nil }
         XCTAssertEqual(items.count, 3)
-        let unsaid = HeaderShape.Item.titleFont(bold: false)
+        let unsaid = HeaderShape.Item.titleFont(buttons[0].traitCollection)
         for state: UIControl.State in [.normal, .highlighted, .disabled] {
             let font = try XCTUnwrap(items[0].titleTextAttributes(for: state)?[.font] as? UIFont, "state \(state.rawValue)")
             XCTAssertEqual(font.pointSize, 12, "the author's size")
@@ -294,34 +294,83 @@ final class BarFaceIOSTests: XCTestCase {
         }
         let clock = try XCTUnwrap(HeaderShape.Item(buttons[0]).font)
         XCTAssertEqual(clock.pointSize, 12)
-        XCTAssertEqual(TextEngine.controlWeight(clock), TextEngine.controlWeight(HeaderShape.Item.titleFont(bold: true)))
-        XCTAssertGreaterThan(TextEngine.controlWeight(clock), TextEngine.controlWeight(HeaderShape.Item.titleFont(bold: false)))
+        let traits = buttons[0].traitCollection
+        let bold = HeaderShape.Item.titleFont(traits)
+        let regular = HeaderShape.Item.titleFont(traits.modifyingTraits { $0.legibilityWeight = .regular })
+        XCTAssertEqual(TextEngine.controlWeight(clock), TextEngine.controlWeight(bold))
+        XCTAssertGreaterThan(TextEngine.controlWeight(clock), TextEngine.controlWeight(regular))
         let edit = try XCTUnwrap(HeaderShape.Item(buttons[1]).font, "an authored 400, stepped, is the author's")
         XCTAssertEqual(TextEngine.controlWeight(edit), 600)
     }
 
     /// The font a row left unsaid keeps (`titleFont`) is the one UIKit
-    /// draws a plain bar item's title in, read from a laid-out bar, with
-    /// Bold Text and without.
+    /// draws a plain bar item's title in, read from a laid-out bar at text
+    /// sizes below, at and past the two its size grows between, with Bold
+    /// Text and without. An item in that bar that writes only a weight has
+    /// the stock title's size, and one that writes a size keeps it.
     func testTheUnsaidTitleFontIsUIKits() throws {
-        for bold in [false, true] {
-            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
-            if bold { window.traitOverrides.legibilityWeight = .bold }
-            let root = UIViewController()
-            root.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Edit", style: .plain, target: nil, action: nil)
-            let nav = UINavigationController(rootViewController: root)
-            window.rootViewController = nav
-            window.isHidden = false
-            defer { window.isHidden = true }
-            nav.view.layoutIfNeeded()
-            nav.navigationBar.layoutIfNeeded()
-            func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
-            let edit = try XCTUnwrap(labels(nav.navigationBar).first { $0.text == "Edit" }, "the item's title label")
-            let expected = HeaderShape.Item.titleFont(bold: bold)
-            XCTAssertEqual(edit.traitCollection.legibilityWeight == .bold, bold)
-            XCTAssertEqual(edit.font.pointSize, expected.pointSize, "bold \(bold)")
-            XCTAssertEqual(edit.font.fontName, expected.fontName, "bold \(bold)")
-            XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "bold \(bold)")
+        let categories: [UIContentSizeCategory] = [
+            .extraSmall, .large, .extraLarge, .extraExtraLarge, .extraExtraExtraLarge, .accessibilityExtraExtraExtraLarge
+        ]
+        var weighted = ButtonFace()
+        weighted.title = "Save"
+        weighted.rows.title = ["font_weight": .number(300)]
+        var sized = ButtonFace()
+        sized.title = "Done"
+        sized.rows.title = ["font_size": .number(12)]
+        func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
+
+        for category in categories {
+            for legibility: UILegibilityWeight in [.regular, .bold] {
+                let context = "\(category.rawValue), \(legibility == .bold ? "bold" : "regular") legibility"
+                let traits = UITraitCollection {
+                    $0.preferredContentSizeCategory = category
+                    $0.legibilityWeight = legibility
+                }
+                let p = Presenter()
+                defer { p.reset() }
+                p.buttonFace = { $0 == 1 ? weighted : sized }
+                let header = NodeView(id: 100, kind: "view", presenter: p)
+                header.props["semanticTag"] = "header"
+                let shape = (1...2).map { id in
+                    let button = NodeView(id: UInt32(id), kind: "control", presenter: p)
+                    button.props["type"] = "button"
+                    header.container.addSubview(button)
+                    button.traitOverrides.preferredContentSizeCategory = category
+                    button.traitOverrides.legibilityWeight = legibility
+                    button.updateTraitsIfNeeded()
+                    return HeaderShape.Item(button)
+                }
+                let items = p.navigationHost.barItems(shape, RouteController(header))
+                let stock = UIBarButtonItem(title: "Edit", style: .plain, target: nil, action: nil)
+                let root = UIViewController()
+                root.navigationItem.rightBarButtonItems = [stock] + items
+                let nav = UINavigationController(rootViewController: root)
+                let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+                window.traitOverrides.preferredContentSizeCategory = category
+                window.traitOverrides.legibilityWeight = legibility
+                window.rootViewController = nav
+                window.isHidden = false
+                defer { window.isHidden = true }
+                nav.view.layoutIfNeeded()
+                nav.navigationBar.layoutIfNeeded()
+
+                let titles = labels(nav.navigationBar)
+                let edit = try XCTUnwrap(titles.first { $0.text == "Edit" }, "\(context), stock title")
+                let save = try XCTUnwrap(titles.first { $0.text == "Save" }, "\(context), weight-only title")
+                let done = try XCTUnwrap(titles.first { $0.text == "Done" }, "\(context), size-only title")
+                let writtenWeight = try XCTUnwrap(shape[0].font, "\(context), weight-only font")
+                let expected = HeaderShape.Item.titleFont(traits)
+                XCTAssertEqual(edit.traitCollection.legibilityWeight, legibility, context)
+                XCTAssertEqual(edit.font.pointSize, expected.pointSize, "\(context), stock size")
+                XCTAssertEqual(edit.font.fontName, expected.fontName, "\(context), stock font name")
+                XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "\(context), stock weight")
+                XCTAssertEqual(save.font.pointSize, edit.font.pointSize, "\(context), weight-only size")
+                XCTAssertEqual(TextEngine.controlWeight(writtenWeight), 300, "\(context), authored weight")
+                // UIKit's label steps the weight it is given under Bold Text
+                if legibility == .regular { XCTAssertEqual(TextEngine.controlWeight(save.font), 300, "\(context), weight as drawn") }
+                XCTAssertEqual(done.font.pointSize, 12, "\(context), authored size")
+            }
         }
     }
 }

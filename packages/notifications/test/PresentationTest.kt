@@ -1,9 +1,11 @@
 package exact.notifications
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.os.SystemClock
 import dev.exact.canvas.Activations
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.Extensions
@@ -11,6 +13,7 @@ import dev.exact.canvas.Native
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -22,7 +25,7 @@ import org.robolectric.annotation.Implements
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], manifest = Config.NONE, shadows = [PresentationTest.Session::class])
+@Config(sdk = [35], manifest = Config.NONE, instrumentedPackages = ["exact.notifications.Later"], shadows = [PresentationTest.Session::class])
 class PresentationTest {
     @Implements(Native::class, isInAndroidSdk = false)
     class Session {
@@ -36,6 +39,11 @@ class PresentationTest {
             }
         }
     }
+
+    /** [Later] is instrumented, so the wall clock it reads is Robolectric's. */
+    private val now = 1_800_000_000_000L
+
+    @Before fun setTheClock() { SystemClock.setCurrentTimeMillis(now) }
 
     @Test fun aNamedGroupKeepsItsChildrenAndSilencesItsSummary() {
         val app: Context = RuntimeEnvironment.getApplication()
@@ -56,9 +64,10 @@ class PresentationTest {
         check("summary", "field-trip", true, Notification.GROUP_ALERT_CHILDREN)
         NotificationsModule.post(app, fern.put("silent", true))
         check("fern", "field-trip", false, Notification.GROUP_ALERT_SUMMARY)
-        Later.schedule(app, summary.put("silent", true).put("title", "Updated"), System.currentTimeMillis() + 5000)
+        Later.schedule(app, summary.put("silent", true).put("title", "Updated"), now + 5000)
         Later.rearm(app)
-        Later.due(app, "summary")
+        SystemClock.setCurrentTimeMillis(now + 5000)
+        Later.settle(app, "summary")
         check("summary", "field-trip", true, Notification.GROUP_ALERT_CHILDREN)
         val updated = manager.activeNotifications.single { it.tag == "summary" }.notification
         assertEquals("Updated", updated.extras.getCharSequence(Notification.EXTRA_TITLE))
@@ -105,14 +114,68 @@ class PresentationTest {
         }
     }
 
+    @Test fun aKeptPostWaitsForItsOwnTime() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("lab", "Reminders", NotificationManager.IMPORTANCE_DEFAULT))
+        val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
+        val post = JSONObject().put("identifier", "id").put("tag", "id").put("channel", "lab").put("title", "Soon")
+        val later = now + 3_600_000
+        Later.schedule(app, post, now + 60_000)
+        // The first alarm sends its broadcast, and the tag is scheduled again for later before it arrives.
+        SystemClock.setCurrentTimeMillis(now + 60_000)
+        alarms.fireAlarm(alarms.scheduledAlarms.single())
+        val sent = shadowOf(app).broadcastIntents.single()
+        Later.cancel(app, "id")
+        Later.schedule(app, post.put("title", "Later"), later)
+        PostReceiver().onReceive(app, sent)
+        assertTrue(manager.activeNotifications.isEmpty())
+        assertEquals(later, alarms.scheduledAlarms.single().triggerAtMs)
+        // A millisecond early with its own alarm used up, as when the clock is set back before the broadcast
+        // arrives: the post is armed again.
+        SystemClock.setCurrentTimeMillis(later - 1)
+        alarms.fireAlarm(alarms.scheduledAlarms.single())
+        PostReceiver().onReceive(app, sent)
+        assertTrue(manager.activeNotifications.isEmpty())
+        assertEquals(later, alarms.scheduledAlarms.single().triggerAtMs)
+        SystemClock.setCurrentTimeMillis(later)
+        val own = alarms.scheduledAlarms.single()
+        assertEquals(AlarmManager.RTC_WAKEUP, own.getType())
+        alarms.fireAlarm(own)
+        PostReceiver().onReceive(app, shadowOf(app).broadcastIntents.last())
+        assertEquals("Later", manager.activeNotifications.single().notification.extras.getCharSequence(Notification.EXTRA_TITLE))
+        manager.cancelAll()
+        PostReceiver().onReceive(app, sent)
+        Later.rearm(app)
+        assertTrue(manager.activeNotifications.isEmpty())
+    }
+
+    @Test fun rearmingPostsWhatIsOverdueArmsTheRestAndDropsWhatCannotBeRead() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("lab", "Reminders", NotificationManager.IMPORTANCE_DEFAULT))
+        val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
+        fun record(tag: String) = JSONObject().put("identifier", tag).put("tag", tag).put("channel", "lab").put("title", tag)
+        Later.schedule(app, record("future"), now + 5000)
+        Later.schedule(app, record("overdue"), now)
+        val kept = app.getSharedPreferences("exact.notifications.later", Context.MODE_PRIVATE)
+        kept.edit().putString("torn", "{").putInt("number", 7).putString("timeless", record("timeless").put("at", "soon").toString()).apply()
+        // Firing an alarm uses it up, as a restart does: the one found afterwards is `rearm`'s.
+        alarms.scheduledAlarms.toList().forEach(alarms::fireAlarm)
+        Later.rearm(app)
+        assertEquals(now + 5000, alarms.scheduledAlarms.single().triggerAtMs)
+        assertEquals(setOf("future"), kept.all.keys)
+        assertEquals(listOf("overdue"), manager.activeNotifications.map { it.tag })
+    }
+
     @Test fun aTimedPostReportsTheSystemHandoffOnlyWhileVisible() {
         val app: Context = RuntimeEnvironment.getApplication()
         val manager = app.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("lab", "Reminders", NotificationManager.IMPORTANCE_DEFAULT))
         val post = JSONObject().put("identifier", "id").put("tag", "").put("channel", "lab").put("title", "Reminder")
         fun due() {
-            Later.schedule(app, post, System.currentTimeMillis() + 5000)
-            Later.due(app, "id")
+            Later.schedule(app, post, now)
+            Later.settle(app, "id")
         }
         val context = ExtensionContext(app, "notifications")
         // Other tests in this process may already have drawn their first frame.

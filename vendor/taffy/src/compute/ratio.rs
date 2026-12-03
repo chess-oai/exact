@@ -31,6 +31,7 @@ pub(crate) struct Ratio {
 impl Ratio {
     /// The style's ratio, if it has a usable one. `pb_sum` is the resolved
     /// padding + border of each axis.
+    #[inline(always)]
     pub(crate) fn of(style: &impl CoreStyle, pb_sum: Size<f32>) -> Option<Self> {
         let ratio = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0)?;
         let inset = if style.box_sizing() == BoxSizing::ContentBox || style.aspect_ratio_content_box() {
@@ -122,6 +123,7 @@ pub(crate) fn floors_height(style: &impl CoreStyle, min_height: Option<f32>) -> 
 
 /// A style's resolved border-box size, min and max through its ratio, if
 /// it has one; unchanged otherwise.
+#[inline(always)]
 pub(crate) fn sizes_through_ratio(
     style: &impl CoreStyle,
     pb_sum: Size<f32>,
@@ -139,6 +141,7 @@ pub(crate) fn sizes_through_ratio(
 /// no width and a supplied height treats the transferred width as a floor
 /// when min-width is auto and neither overflow axis scrolls. Wider content
 /// can exceed the transferred maximum; an indefinite-height probe keeps it.
+#[inline(always)]
 pub(crate) fn container_sizes_through_ratio(
     style: &impl CoreStyle,
     pb_sum: Size<f32>,
@@ -175,6 +178,7 @@ pub(crate) fn container_sizes_through_ratio(
 
 /// `limits` (a min or a max) transferred through `ratio` into the axes the
 /// style does not size (`sized`); a sized axis keeps its own limit only.
+#[inline(always)]
 pub(crate) fn transfer_into_unsized(
     limits: Size<Option<f32>>,
     ratio: Option<Ratio>,

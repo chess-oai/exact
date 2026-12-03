@@ -683,9 +683,7 @@ impl<D: DataSource> Presenter<D> {
             });
             return Ok(true);
         }
-        // A link with no `press` shows its press too (LLP 1121 D8, as amended),
-        // and is followed by the lift's hit as before.
-        let pressed = view.and_then(|view| self.press_target(view));
+        let pressed = view.and_then(|view| self.press_target(view, (x, y)));
         // `-exact-press-haptic` plays at the press, the host's own as the
         // scale and paint below are (LLP 1077 D14; LLP 1061 D7).
         if let Some(id) = pressed {
@@ -1314,12 +1312,15 @@ impl<D: DataSource> Presenter<D> {
                         self.focus_for_press(hit, (x, y), now_ms, self.contact_is_direct());
                     }
                     self.press_point = Some((x, y));
-                    // Read before the press, whose handler may remove it: a
-                    // link is followed after its press, as `press_at` has it.
-                    let link = self.link_at(hit, x, y);
-                    self.activate(id, now_ms);
-                    if let Some(href) = link {
-                        self.follow(hit, &href, now_ms);
+                    let link = self.link_at(hit, Some((x, y)));
+                    if self.link_listener(hit, id, link.as_ref())
+                        || link.as_ref().is_some_and(|link| link.owner == id)
+                            && self.top_invoker(id) == Some(id)
+                    {
+                        self.activate(id, now_ms);
+                    }
+                    if let Some(link) = link {
+                        self.follow_press_link(hit, link, now_ms);
                     }
                 }
             }

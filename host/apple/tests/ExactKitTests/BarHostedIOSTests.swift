@@ -1107,24 +1107,103 @@ final class BarHostedIOSTests: XCTestCase {
                            ["op": "style", "id": 7, "style": ["accent_color": green, "written": ["accent_color"]]],
                            ["op": "style", "id": 5, "style": ["accent_color": green]]]))
         XCTAssertEqual(rgba(), [0, 0.8, 0, 1], "an accent written on a box between them")
-        // One the spinner writes as the tint (`AccentColor`) is the design's accent, not the readout's green
+        // One the spinner writes as the tint (`AccentColor`) is its bar's tint, not the readout's green
         let tint: [String: Any] = ["sys": "@tint", "c": [[0, 136, 255, 255], [0, 145, 255, 255]]]
         p.apply(wireBatch([["op": "style", "id": 4, "style": ["accent_color": green, "written": ["accent_color"]]],
                            ["op": "style", "id": 7, "style": ["accent_color": green]],
                            ["op": "style", "id": 5, "style": ["accent_color": tint, "written": ["accent_color"]]]]))
-        // With no theme's accent here, the design's is the window's tint
-        let design = try XCTUnwrap(ThemeRoles.color("AccentColor", in: indicator) ?? indicator.window?.tintColor, "in a window")
-        XCTAssertNotEqual(design, ControlHost.platformInk)
-        XCTAssertEqual(indicator.color.resolvedColor(with: indicator.traitCollection), design.resolvedColor(with: indicator.traitCollection), "the design's accent")
+        // The item is in no bar here: the tint it has is its window's
+        let barTint = try XCTUnwrap(item.tintColor)
+        XCTAssertNotEqual(barTint, ControlHost.platformInk)
+        XCTAssertEqual(indicator.color.resolvedColor(with: indicator.traitCollection), barTint.resolvedColor(with: indicator.traitCollection), "its bar's tint")
         XCTAssertNotEqual(rgba(), [0, 0.8, 0, 1], "not the readout's")
         // `Highlight` is a fifth of it
         let highlight: [String: Any] = ["sys": "@tint/0.2", "c": [[0, 136, 255, 51], [0, 145, 255, 51]]]
         p.apply(wireBatch([["op": "style", "id": 5, "style": ["accent_color": highlight, "written": ["accent_color"]]]]))
         XCTAssertEqual(indicator.color.resolvedColor(with: indicator.traitCollection),
-                       design.withAlphaComponent(0.2).resolvedColor(with: indicator.traitCollection), "`Highlight`'s share of the accent")
+                       barTint.withAlphaComponent(0.2).resolvedColor(with: indicator.traitCollection), "`Highlight`'s share of that tint")
         // `auto` is UIKit's own colour
         p.apply(wireBatch([["op": "style", "id": 5, "style": ["accent_color": "auto", "written": ["accent_color"]]]]))
         XCTAssertEqual(indicator.color, ControlHost.platformInk, "`auto` leaves UIKit's")
+    }
+
+    /// LLP 1141.004 D3: `AccentColor` on a readout's spinner, as its `accent-color` or its `color`, is the tint
+    /// its item has in the bar, whatever accent the page gave the spinner: from when the item enters a window,
+    /// through a change of that tint, and UIKit's grey while an alert dims the bar. A readout made behind the
+    /// alert takes the tint the bar has under the grey, and an accent the readout writes greys as well. A
+    /// readout the bar gives back is the page's again.
+    func testAReadoutsSpinnerFollowsItsBarsTint() throws {
+        let tint: [String: Any] = ["sys": "@tint", "c": [[0, 136, 255, 255], [0, 145, 255, 255]]]
+        let rows: [(UInt32, String)] = [(5, "accent_color"), (6, "text_color")]
+        func spinner(_ id: UInt32, _ style: [String: Any]) -> [[String: Any]] {
+            [["op": "create", "id": id, "kind": "control", "props": ["type": "progress"], "style": style],
+             ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 20.0, "h": 20.0]]
+        }
+        let spinners = rows.flatMap { id, row in
+            // The `color` case keeps the page's red accent, a row the spinner only inherits
+            var style: [String: Any] = ["accent_color": [255, 0, 0, 255], "written": [row]]
+            style[row] = tint
+            return spinner(id, style)
+        }
+        let p = route([status(4)] + spinners, kids: [4], more: [["op": "children", "id": 4, "ids": [5, 6]]])
+        let route = RouteController(try XCTUnwrap(p.views[1]))
+        func item(_ id: UInt32) throws -> HostedItemView {
+            let shape = try XCTUnwrap(bar(p).trailing.first { $0.id == id })
+            return try XCTUnwrap(p.navigationHost.barItems([shape], route).first?.customView as? HostedItemView)
+        }
+        let first = try item(4)
+        p.apply(wireBatch([]))
+        let indicators = try rows.map { id, row in (try XCTUnwrap(p.controls.spinners[id]), row) }
+        for (indicator, row) in indicators { XCTAssertNil(indicator.window, row) }
+
+        func check(_ indicator: UIActivityIndicatorView, _ expected: UIColor, _ message: String, line: UInt = #line) {
+            func channels(_ color: UIColor) -> [CGFloat] {
+                var (r, g, b, a) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
+                color.resolvedColor(with: indicator.traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
+                return [r, g, b, a].map { ($0 * 255).rounded() }
+            }
+            XCTAssertEqual(channels(indicator.color), channels(expected), message, line: line)
+        }
+        func checkBoth(_ expected: UIColor, _ moment: String, line: UInt = #line) {
+            for (indicator, row) in indicators { check(indicator, expected, "\(row): \(moment)", line: line) }
+        }
+
+        window.tintColor = .systemOrange
+        // Stands for the bar, which a route's accent tints and UIKit dims behind an alert
+        let screen = UIView(frame: window.bounds)
+        window.addSubview(screen)
+        screen.addSubview(first)
+        checkBoth(.systemOrange, "the tint of the window its item entered")
+        screen.tintColor = .systemPurple
+        checkBoth(.systemPurple, "the bar's own tint, not its window's")
+        screen.tintAdjustmentMode = .dimmed
+        let grey = UIColor.systemPurple.dimmedTint(share: 1)
+        checkBoth(grey, "UIKit's grey behind an alert")
+
+        let green = [0, 204, 0, 255]
+        p.apply(wireBatch([status(7, style: ["accent_color": green, "written": ["accent_color"]]),
+                           ["op": "children", "id": 2, "ids": [3, 4, 7]]]))
+        let second = try item(7)
+        screen.addSubview(second)
+        p.apply(wireBatch(spinner(8, ["accent_color": tint, "written": ["accent_color"]]) + spinner(9, ["accent_color": green])
+                          + [["op": "children", "id": 7, "ids": [8, 9]]]))
+        let late = try XCTUnwrap(p.controls.spinners[8])
+        let authored = try XCTUnwrap(p.controls.spinners[9])
+        let greenTint = UIColor(red: 0, green: 0.8, blue: 0, alpha: 1)
+        XCTAssertEqual(late.tintAdjustmentMode, .dimmed, "made behind the alert")
+        check(late, grey, "UIKit's grey from its first sync")
+        check(authored, greenTint.dimmedTint(share: 1), "the readout's written accent greys too")
+        late.tintAdjustmentMode = .normal
+        check(late, .systemPurple, "its own tint is the bar's as it is under the grey")
+        late.tintAdjustmentMode = .automatic
+
+        screen.tintAdjustmentMode = .automatic
+        checkBoth(.systemPurple, "the tint again")
+        check(late, .systemPurple, "the bar's tint once the alert goes")
+        check(authored, greenTint, "the readout's written accent once the alert goes")
+
+        p.navigationHost.barHosted.show([], in: route)
+        check(indicators[1].0, UIColor(red: 1, green: 0, blue: 0, alpha: 1), "back in the page, the page's accent")
     }
 
     /// A button `visibility` hides, with all it holds, is no item: UIKit's bar keeps no room for an item
@@ -1176,6 +1255,27 @@ final class BarHostedIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": 9, "set": quiet]]))
         XCTAssertEqual(entries(), ["Idle", "Saved", nil, nil, "Seen"], "and go with them")
         XCTAssertEqual(try counts(), [1, 1, 0, 0, 1])
+    }
+
+    /// A link item takes its press, under a tap on the item and under the agent's: the header above it that
+    /// hears `press` hears none (docs/contract-grammar.md, "`press` is DOM's `click` stopped at its handler").
+    /// A link item to a fragment is followed to the visit shown at that fragment (LLP 1153 D5).
+    func testALinkItemTakesItsPressAndAFragmentIsTheVisitShown() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "a link item follows through the app, which a hosted test has") }
+        let session = try session(), p = session.presenter
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
+        let reply = p.navigationHost.activateChrome(try node("history-link", in: p))
+        XCTAssertNil(reply?["error"], "\(reply ?? [:])")
+        until("the agent's tap followed the link") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try XCTUnwrap(item("about-link", on: try XCTUnwrap(nav.topViewController)).target as? BarPress).press()
+        until("a tap on the item followed the link") { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
+        let about = try XCTUnwrap(nav.topViewController)
+        until("the fragment's link is an item") { self.shown("details-link", on: about) != nil }
+        try XCTUnwrap(item("details-link", on: about).target as? BarPress).press()
+        XCTAssertEqual(session.location, "/history/about#details")
+        waitForMainQueue()
+        XCTAssertEqual(nav.viewControllers.count, 3, "the fragment is the route that shows")
+        XCTAssertEqual(try node("header-presses", in: p).drawnContent, "0", "each link took its press")
     }
 
     /// On a pushed route laid out by the kernel, where a hidden link's symbol computes hidden with it: the

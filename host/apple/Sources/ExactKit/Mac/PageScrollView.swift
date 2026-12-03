@@ -51,6 +51,8 @@ package final class PageScrollView: NSScrollView {
     // hovered when this one stops being key.
     var pointerTracking: ((NSEvent) -> Void)?
     var lostKey: (() -> Void)?
+    /// The window server moved the window, as a person's drag of it does.
+    var windowMoved: (() -> Void)?
     private var keyObserver: NSObjectProtocol?
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -231,6 +233,18 @@ package final class PageScrollView: NSScrollView {
         keyObserver = window.map { window in
             NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in self?.lostKey?() }
         }
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didMoveNotification, object: nil)
+        if let window {
+            center.addObserver(self, selector: #selector(windowDidMove(_:)), name: NSWindow.didMoveNotification, object: window)
+        }
+    }
+    /// AppKit hears of the window server's move in an AppKit-defined event for the window. A move the
+    /// application makes (a zoom, `setFrame`) posts the notification inside the call, under whatever event is current.
+    @objc private func windowDidMove(_ note: Notification) {
+        guard let event = NSApp.currentEvent, event.type == .appKitDefined, event.subtype == .windowMoved,
+              event.windowNumber == window?.windowNumber else { return }
+        windowMoved?()
     }
     package override func tile() {
         super.tile()
@@ -262,8 +276,8 @@ package final class PageScrollView: NSScrollView {
         if verticalScrollElasticity != y { verticalScrollElasticity = y }
     }
     func pinInsets() {
-        // A scroller D14's writer holds is its alone (`ScrollInsetsMac.Claim`)
-        guard ScrollInsetsMac.claim(of: self) == nil else { return }
+        // A scroller D14's writer holds is its alone (`NSScrollView.writerHolds`)
+        guard !writerHolds else { return }
         if automaticallyAdjustsContentInsets { automaticallyAdjustsContentInsets = false }
         if contentInsets.top != 0 || contentInsets.left != 0 || contentInsets.bottom != 0 || contentInsets.right != 0 {
             contentInsets = NSEdgeInsetsZero
@@ -281,7 +295,7 @@ extension NSScrollView {
     /// viewport are as CSS lays them out. The inset on each side is how far
     /// this view reaches into the window outside `contentLayoutRect`.
     func insetScrollersFromChrome() {
-        guard ScrollInsetsMac.claim(of: self) == nil else { return }
+        guard !writerHolds else { return }
         var insets = NSEdgeInsetsZero
         if let window, window.styleMask.contains(.fullSizeContentView), !isHiddenOrHasHiddenAncestor {
             let safe = convert(window.contentLayoutRect, from: nil), box = bounds

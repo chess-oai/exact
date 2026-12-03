@@ -78,10 +78,6 @@ impl<D: DataSource> Presenter<D> {
             return Err("this module tap needs a supported Android reader touch".into());
         }
         let now = self.host.now();
-        let actual = self.hit(x, y).and_then(|hit| {
-            self.control_target(hit)
-                .or_else(|| self.handler_target(hit, EventKind::Press))
-        });
         let mut avoided = None;
         if at.is_none() {
             let middle = self.press_reach(id, x, y);
@@ -116,22 +112,14 @@ impl<D: DataSource> Presenter<D> {
                 return Err(addressed_refusal(id, Some(inner), false));
             }
         }
-        let actual = if avoided.is_some() {
-            self.hit(x, y).and_then(|hit| {
-                self.control_target(hit)
-                    .or_else(|| self.handler_target(hit, EventKind::Press))
-            })
-        } else {
-            actual
-        };
+        let actual = self
+            .hit(x, y)
+            .and_then(|hit| self.addressed_press_target(hit, (x, y)));
         if let Some(actual) = actual.filter(|actual| {
             at.is_none()
                 && *actual != id
                 && !self.drawn_in(*actual, id)
-                && self
-                    .control_target(id)
-                    .or_else(|| self.handler_target(id, EventKind::Press))
-                    != Some(*actual)
+                && self.addressed_press_target(id, (x, y)) != Some(*actual)
         }) {
             return Err(format!(
                 "view {id} activates view {actual} at its projected center"
@@ -150,10 +138,7 @@ impl<D: DataSource> Presenter<D> {
         // it, and a tap whose target they took away or replaced presses nothing.
         let target = |p: &mut Self| {
             let hit = p.hit(x, y)?;
-            let pressed = p
-                .control_target(hit)
-                .or_else(|| p.handler_target(hit, EventKind::Press))
-                .unwrap_or(hit);
+            let pressed = p.addressed_press_target(hit, (x, y)).unwrap_or(hit);
             p.host.kernel().node(pressed).map(|n| n.key)
         };
         let before = target(self);
@@ -193,6 +178,16 @@ impl<D: DataSource> Presenter<D> {
             num(r2(x)),
             num(r2(y))
         ))
+    }
+
+    fn addressed_press_target(&self, hit: ViewId, point: (f32, f32)) -> Option<ViewId> {
+        self.control_target(hit).or_else(|| {
+            let (target, link) = self.press_targets(hit, Some(point));
+            target.or_else(|| {
+                link.filter(|link| link.href.is_some())
+                    .map(|link| link.owner)
+            })
+        })
     }
 
     /// Default viewport point for an addressed tap, contextmenu, hover or mouse

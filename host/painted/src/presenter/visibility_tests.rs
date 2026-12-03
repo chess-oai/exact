@@ -406,15 +406,17 @@ fn common_ancestor_clicks(attached: bool) {
 }
 
 #[test]
-fn captured_mouse_click_bubbles_through_a_child_hidden_by_pointerup() {
+fn captured_mouse_click_respects_link_ancestry_through_a_child_hidden_by_pointerup() {
+    const URL: &str = "https://example.com/child";
+    let link = format!("link href=\"{URL}\"");
     let mut actual = Vec::new();
-    for hidden in ["display", "visibility"] {
+    let mut expected = Vec::new();
+    for (hidden, value, parent, presses) in [
+        ("display", "none", "box", "press "),
+        ("visibility", "hidden", "box", "press "),
+        ("display", "none", link.as_str(), ""),
+    ] {
         for feedback in ["", "-exact-press-opacity=0.5"] {
-            let value = if hidden == "display" {
-                "none"
-            } else {
-                "hidden"
-            };
             let source = format!(
                 r#"component App
   state hidden = "inherit"
@@ -425,7 +427,8 @@ fn captured_mouse_click_bubbles_through_a_child_hidden_by_pointerup() {
     seen = `${{seen}}press `
   view
     box width=300 height=200 press=pressed {feedback}
-      box testId="child" width=100 height=60 {hidden}=hidden pointerup=up
+      {parent}
+        box testId="child" width=100 height=60 {hidden}=hidden pointerup=up
       text seen testId="seen"
 "#
             );
@@ -439,23 +442,30 @@ fn captured_mouse_click_bubbles_through_a_child_hidden_by_pointerup() {
             )
             .unwrap();
             assert!(error.is_none());
+            let followed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let opened = followed.clone();
+            p.set_url_opener(move |url| {
+                assert_eq!(url, URL);
+                opened.set(true);
+                Ok(())
+            });
             let frame = p.display_frame().unwrap();
             assert!(p.display_complete(&frame));
+            assert_eq!(p.hit(20., 20.), Some(id(&p, "child")));
             p.pointer_down(20., 20., 1.).unwrap();
             p.pointer_up(20., 20., 2.).unwrap();
-            actual.push(
-                p.host
-                    .kernel()
-                    .node(id(&p, "seen"))
-                    .unwrap()
-                    .props
-                    .str(PropId::Text)
-                    .unwrap()
-                    .to_string(),
+            let run = p.host.runner();
+            assert_eq!(
+                run.slot("hidden").and_then(exact_runner::Value::as_str),
+                Some(value)
             );
+            let seen = run.slot("seen").unwrap().as_str().unwrap().to_owned();
+            let label = (hidden, parent, feedback);
+            actual.push((label, seen, followed.get()));
+            expected.push((label, presses.to_owned(), parent != "box"));
         }
     }
-    assert_eq!(actual, vec!["press "; 4]);
+    assert_eq!(actual, expected);
 }
 
 #[test]

@@ -149,10 +149,32 @@ extension Agent {
         let hidden = (presenter.views.values.compactMap(\.web) + session.natives.snapshotViews.values).map { ($0, $0.isHidden) }
         hidden.forEach { $0.0.isHidden = true }
         #endif
+        // A GPU canvas in the picture, whichever session's, shows as the frame it presented (the module's readback
+        // where it kept no sample), in a layer over its Metal layer, which is hidden. drawHierarchy on the iOS 27.2
+        // simulator composites a Metal layer, so a picture drawn under a visible one shows a translucent canvas twice.
+        // A readback can apply a batch, and a Metal layer takes its view's new size at layout: both come first.
+        let canvasImages = ExactApp.shared.sessions.flatMap(\.presenter.views.values)
+            .filter { $0.kind == "canvas" && !$0.cssVisibilityHidden && $0.isDescendant(of: captureView) }
+            .compactMap { node in (node.canvases?.sampledFrame(of: node) ?? node.canvases?.picture(of: node)).map { (node, $0) } }
+        captureView.layoutIfNeeded()
+        var canvasPictures: [(metal: CAMetalLayer, hidden: Bool, picture: CALayer)] = []
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for (node, image) in canvasImages {
+            guard let metal = node.metal?.metalLayer, let parent = metal.superlayer else { continue }
+            let picture = CALayer()
+            picture.frame = metal.frame
+            picture.zPosition = metal.zPosition
+            picture.contents = image
+            parent.insertSublayer(picture, above: metal)
+            canvasPictures.append((metal, metal.isHidden, picture))
+            metal.isHidden = true
+        }
+        CATransaction.commit()
+        Capture.canvasesLayered = true
         Capture.capturing = true
         // drawHierarchy can reuse a clean backing layer without calling draw.
-        // Materialize this turn's web/GPU pictures before composing the hierarchy.
-        let captured = presenter.views.values.filter { Capture.web[$0.id] != nil || $0.kind == "canvas" }
+        // Materialize this turn's guest pictures before composing the hierarchy.
+        let captured = presenter.views.values.filter { Capture.web[$0.id] != nil }
         for node in captured { node.setNeedsDisplay(); node.layer.displayIfNeeded() }
         session.natives.redrawForCapture()
         // Header nodes the app's navigation bar leaves out, as the agent's
@@ -175,6 +197,10 @@ extension Agent {
             }
         }
         Capture.capturing = false
+        Capture.canvasesLayered = false
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for (metal, hidden, picture) in canvasPictures { picture.removeFromSuperlayer(); metal.isHidden = hidden }
+        CATransaction.commit()
         #if !targetEnvironment(simulator)
         hidden.forEach { $0.0.isHidden = $0.1 }
         #endif

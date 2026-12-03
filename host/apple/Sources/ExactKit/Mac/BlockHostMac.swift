@@ -184,14 +184,23 @@ package final class BlockHost {
             presenter.topLayerChanged()
         }
         tellInsets(node, in: container)
-        // A container the node has since left samples it no more: a later layout of it is no update of this owner's
-        (container as? BlockView)?.laidOut = { [weak self, weak node, weak container] in
-            guard let self, let node, let container, self.entries[node.id]?.node === node, node.superview === container else { return }
-            self.sample(node, in: container)
-            // A layout that moved only the band (a toolbar shown at the same size) tells the update alone
-            if self.presenter?.session?.ownerLayout == true, !self.pending.isEmpty { self.tell([]) }
+        // Sample all owners residing in `container` (e.g. stacked routes in a shared split detail pane)
+        // and rewrite any scrollers in `container` whose band or owner moved.
+        (container as? BlockView)?.laidOut = { [weak self, weak container] in
+            guard let self, let container else { return }
+            var any = false
+            for entry in self.entries.values where entry.node.superview === container {
+                any = true
+                self.sample(entry.node, in: container)
+            }
+            guard any else { return }
+            if self.presenter?.session?.ownerLayout == true {
+                if !self.pending.isEmpty { self.tell([]) }
+                self.presenter?.ownerTerms.rewrite(in: container)
+            }
         }
         tell([(node.id, block)], placements: [(node.id, placement)], shows: placeholder ? [(node.id, true)] : [])
+        if presenter.session?.ownerLayout == true { presenter.ownerTerms.rewrite(in: container) }
     }
 
     /// @ref LLP 1123 D3, D9 — an owner's local insets: its container's safe
@@ -236,13 +245,16 @@ package final class BlockHost {
         guard owns(node), entries[node.id]?.block != block || entries[node.id]?.placement != placement else { return }
         entries[node.id]?.block = block
         entries[node.id]?.placement = placement
-        if let container = node.superview { tellInsets(node, in: container) }
+        let container = node.superview
+        if let container { tellInsets(node, in: container) }
         tell([(node.id, block)], placements: [(node.id, placement)])
+        if presenter?.session?.ownerLayout == true, let container { presenter?.ownerTerms.rewrite(in: container) }
     }
 
     /// Give the subtree back to the page, where its authored parent has it.
     package func release(_ node: NodeView) {
         guard owns(node), let entry = entries[node.id] else { return }
+        let oldContainer = node.superview
         let siblings = entry.home.map { authored(NodeView.structural($0.subviews), in: $0) } ?? []
         let following = siblings.drop { $0 !== node }.dropFirst().first { $0.superview === entry.home }
         entries[node.id] = nil
@@ -259,7 +271,11 @@ package final class BlockHost {
             else { home.addSubview(node) }
             presenter?.topLayerChanged()
         } else { node.removeFromSuperview() }
+        if let oldBlock = oldContainer as? BlockView, !entries.values.contains(where: { $0.node.superview === oldBlock }) {
+            oldBlock.laidOut = nil
+        }
         tell([(node.id, nil)], shows: entry.placeholder ? [(node.id, false)] : [])
+        if presenter?.session?.ownerLayout == true { presenter?.ownerTerms.rewrite(in: node) }
     }
 
     /// The batch's `block` op: a block's used size.

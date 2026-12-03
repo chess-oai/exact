@@ -113,26 +113,18 @@ impl<D: DataSource> Presenter<D> {
         }) else {
             return false;
         };
-        let href = (!self
-            .host
-            .runner()
-            .handlers_of(view)
-            .contains(&EventKind::Press))
-        .then(|| {
-            kernel
-                .node(view)
-                .and_then(|n| n.props.link().map(str::to_owned))
-        })
-        .flatten();
         let prior_focus = self.focus;
         if let Some(done) = self.surface_tap(view) {
             if done.is_err() {
                 return false;
             }
         } else if !self.click_control(view, now, Some(view), false) {
-            self.activate_with(view, now, false);
-            if let Some(href) = href {
-                self.follow(view, &href, now);
+            let link = self.link_on(view);
+            if link.is_none() || self.top_invoker(view) == Some(view) {
+                self.activate_with(view, now, false);
+            }
+            if let Some(link) = link {
+                self.follow_press_link(view, link, now);
             }
         }
         if prior_focus != Some(view)

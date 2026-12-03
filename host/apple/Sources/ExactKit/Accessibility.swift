@@ -314,9 +314,11 @@ extension NodeView {
         let description = accessibleDescription
         #if os(macOS)
         // A control's typed values are what AppKit serves its cell.
-        let target: NSView = field ?? presenter?.controls.controls[id] ?? textArea as NSView? ?? self
+        let control = presenter?.controls.controls[id]
+        let target: NSView = field ?? control ?? textArea as NSView? ?? self
         let required = props["accessibilityRequired"] == "true"
-        let enabled = !disabled && !ariaUnavailable
+        // A control a hatch disabled reads disabled, as AppKit reports one.
+        let enabled = !disabled && !ariaUnavailable && control?.isEnabled != false
         if target === self {
             // The host owns these values on the node; native controls still
             // read their cell's values below.

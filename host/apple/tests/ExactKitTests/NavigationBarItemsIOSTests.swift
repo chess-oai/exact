@@ -18,6 +18,37 @@ extension UINavigationItem {
 }
 
 extension NavigationBarIOSTests {
+    /// A text size the window takes while a route shows reaches the item that writes only a weight, in the
+    /// bar showing and on a route another covers, in the batch the change sends.
+    func testAWeightOnlyItemFollowsATextSizeTakenWhileItShows() throws {
+        let session = try fixture("item-text-size", module: false, plan: "BAR_ITEM_WEIGHT")
+        let presenter = session.presenter
+        let nav = try XCTUnwrap(presenter.navigationHost.primaryNavigation)
+        let open = try node(session, "open")
+        let window = try XCTUnwrap(self.window)
+        func labels(_ view: UIView) -> [UILabel] {
+            guard !view.isHidden, view.alpha > 0 else { return [] }
+            return (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels)
+        }
+        window.traitOverrides.legibilityWeight = .regular
+        for category: UIContentSizeCategory in [.large, .accessibilityExtraExtraExtraLarge, .extraLarge] {
+            window.traitOverrides.preferredContentSizeCategory = category
+            window.updateTraitsIfNeeded()
+            nav.view.layoutIfNeeded()
+            let drawn = try XCTUnwrap(labels(nav.navigationBar).first { $0.text == "Open" }?.font, category.rawValue)
+            XCTAssertEqual(drawn.pointSize, HeaderShape.Item.titleFont(window.traitCollection).pointSize, category.rawValue)
+            XCTAssertEqual(TextEngine.controlWeight(drawn), 300, category.rawValue)
+        }
+        presenter.press(open.id)
+        until("the pushed route covers the first") { nav.topViewController?.navigationItem.title == "Notes" && nav.transitionCoordinator == nil }
+        XCTAssertNil(open.window, "the covered route's button is in no window")
+        window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+        window.updateTraitsIfNeeded()
+        let covered = try XCTUnwrap(nav.viewControllers.first?.navigationItem.rightBarButtonItems?.first { $0.title == "Open" })
+        XCTAssertEqual((covered.titleTextAttributes(for: .normal)?[.font] as? UIFont)?.pointSize,
+                       HeaderShape.Item.titleFont(window.traitCollection).pointSize, "the covered route's item")
+    }
+
     func assertBarLayout(_ agent: Agent, _ node: NodeView, _ view: UIView, region: CGRect? = nil,
                          file: StaticString = #filePath, line: UInt = #line) throws {
         let reply = agent.layout(["id": Int(node.id)])

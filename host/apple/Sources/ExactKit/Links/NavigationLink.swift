@@ -660,7 +660,10 @@ package protocol LiftedNodes: AnyObject {
 package protocol HoldsLiftedNodes: UIView {}
 
 /// The view that holds a readout the navigation bar hosts (LLP 1141.004 D3).
-package protocol HoldsBarReadout: HoldsLiftedNodes {}
+package protocol HoldsBarReadout: HoldsLiftedNodes {
+    /// The tint the readout's item has in its bar, as it is before UIKit dims it behind an alert.
+    var barTint: UIColor { get }
+}
 
 extension NodeView {
     /// The readout a navigation bar hosts that holds this node, itself

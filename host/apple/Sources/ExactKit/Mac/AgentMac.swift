@@ -584,12 +584,24 @@ extension Agent {
             contactTracksNative = contactButton != nil
             contactWindow = win
             contact = p
+            #if EXACT_INSPECT
+            // A native button tracks its own contact, and AppKit leaves it out of the region.
+            contactMovesWindow = button == nil && TitleBarAreaMac.windowServerMoves(win, at: toWindow(p))
+            #endif
             send(.leftMouseDown, p)
             return ["contact": Int(v.id), "phase": "down", "at": at(p), "delivery": "platform"]
         case "move":
             guard let from = contact else { return ["error": "no contact is down"] }
             let to = CGPoint(x: req["x"] as? Double ?? from.x + (req["dx"] as? Double ?? 0), y: req["y"] as? Double ?? from.y + (req["dy"] as? Double ?? 0))
             guard to.x.isFinite, to.y.isFinite else { return ["malformed": true, "error": "move needs finite coordinates"] }
+            #if EXACT_INSPECT
+            // The press ends as a person's does when the window moves under it; the contact stays down for its `up` or `cancel`.
+            if contactMovesWindow {
+                presenter.endPresses(in: contactWindow)
+                return ["refused": "window-drag",
+                        "error": "the contact went down under the window's title bar, where a person's drag moves the window and no node follows it. Put what takes a drag below the title bar"]
+            }
+            #endif
             let ms = max(0, req["ms"] as? Double ?? 0)
             if req["modifiers"] != nil { contactFlags = named }
             let steps = max(1, Int(ms / 16))
@@ -624,6 +636,7 @@ extension Agent {
             guard let p = contact else { return ["error": "no contact is down"] }
             contactClock += 1.0 / 60
             presenter.mouseLayoutPan.systemCancel()
+            presenter.endPresses(in: contactWindow) // the release below lands where the contact went down
             contactButton?.cancelHeldContact()
             // End AppKit's tracking loop outside the button's bounds.
             let release = contactTracksNative ? CGPoint(x: -10000, y: -10000) : p
@@ -913,11 +926,6 @@ extension Agent {
         }
         PartLanding.delivered = true
         PartLanding.point = p
-        #if EXACT_INSPECT
-        let windowDrag = TitleBarAreaMac.windowServerMoves(win, at: p) // read before the click changes anything
-        #else
-        let windowDrag = false
-        #endif
         for clicks in 1...count {
             let t = ProcessInfo.processInfo.systemUptime
             let eventNumber = AgentMouseRelease.nextEventNumber()
@@ -942,8 +950,6 @@ extension Agent {
             }
         }
         var reply: [String: Any] = ["tapped": Int(v.id), "at": at, "delivery": "platform"]
-        // A person's click there may move the window and reach no node (`TitleBarAreaMac.windowServerMoves`).
-        if windowDrag { reply["windowDrag"] = true }
         // Its middle reaches a control inside it: the click landed beside it.
         if let avoided { reply["avoided"] = ["middle": [Agent.r2(center.x), Agent.r2(center.y)], "pressing": avoided.pressing ?? NSNull(), "what": avoided.described] as [String: Any] }
         return reply

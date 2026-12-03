@@ -142,7 +142,7 @@ export const classifications = [
     ["painted:host/painted/src/presenter/access/scroll.rs", "Presenter::access_scroll_to"],
     ["painted:host/painted/src/presenter/addressed_tap.rs", "Presenter::presses_itself Presenter::tap Presenter::tap_at"],
     ["painted:host/painted/src/presenter/back.rs", "Presenter::route_back Presenter::system_back"],
-    ["painted:host/painted/src/presenter/bars.rs", "Presenter::bar_choose Presenter::bar_listener"],
+    ["painted:host/painted/src/presenter/bars.rs", "Presenter::bar_choose"],
     ["painted:host/painted/src/presenter/clipboard.rs", "Presenter::clipboard_action Presenter::clipboard_event_at"],
     ["painted:host/painted/src/presenter/collection.rs", "Presenter::collection_scroll_turn Presenter::dispatch_authored_scroll"],
     ["painted:host/painted/src/presenter/contact.rs",
@@ -175,7 +175,7 @@ export const classifications = [
       "Presenter::field_inert Presenter::field_look Presenter::reader_field_action Presenter::reader_field_composing Presenter::reader_field_edited Presenter::reader_field_focused " +
       "Presenter::reader_field_input Presenter::reader_field_scrolled Presenter::reader_field_selected"],
     ["painted:host/painted/src/presenter/ime.rs", "Presenter::ime_begin Presenter::ime_commit Presenter::ime_end Presenter::ime_preedit Presenter::ime_target Presenter::ime_unconverted"],
-    ["painted:host/painted/src/presenter/links.rs", "Presenter::follow Presenter::open_location"],
+    ["painted:host/painted/src/presenter/links.rs", "Presenter::follow Presenter::link_listener Presenter::link_on Presenter::open_location Presenter::press_link Presenter::unhandled_href"],
     ["painted:host/painted/src/presenter/picker.rs", "Presenter::open_document Presenter::open_document_when_active"],
     ["painted:host/painted/src/presenter/pan_release.rs", "Presenter::release_pan"],
     ["painted:host/painted/src/presenter/file_drop.rs",
@@ -203,7 +203,7 @@ export const classifications = [
     ["painted:host/painted/src/presenter/unload.rs", "Presenter::before_unload"],
     ["painted:host/painted/src/presenter/wheel.rs", "Presenter::touchpad_at Presenter::wheel_at"],
     ["painted:host/painted/src/surface_controls.rs",
-      "Presenter::blur Presenter::dispatch_press Presenter::focusable Presenter::forget_pads Presenter::handler_target Presenter::hardware_key Presenter::in_hidden_mover Presenter::listener_parent " +
+      "Presenter::blur Presenter::dispatch_press Presenter::focusable Presenter::forget_pads Presenter::handler_target Presenter::hardware_key Presenter::in_hidden_mover Presenter::kernel_listener_parent Presenter::listener_parent " +
       "Presenter::hardware_key_typing Presenter::hardware_pad Presenter::has_gamepad_input Presenter::mouse_press_target Presenter::press_at Presenter::press_target"],
     ["painted:host/painted/src/surfaces.rs", "Surfaces::sync"],
     ["painted:host/painted/src/transform_binding.rs", "Host::dispatch_transform_held"],

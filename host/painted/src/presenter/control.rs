@@ -741,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_control_defaults_keep_the_nearest_press_and_autofocus() {
+    fn mouse_control_defaults_keep_press_order_and_focus() {
         use super::*;
         let mut actual = Vec::new();
         let mut expected = Vec::new();
@@ -826,10 +826,12 @@ mod tests {
                         .str(PropId::Text)
                         .unwrap()
                         .to_string();
-                    actual.push((kind, own, feedback, seen, own.then(|| p.focus())));
+                    let check_focus = own || kind == "link";
+                    actual.push((kind, own, feedback, seen, p.focus().filter(|_| check_focus)));
                     let events = match kind {
                         "range" => "input change press ",
                         "checkbox" | "radio" => "press input change ",
+                        "link" if !own => "",
                         _ => "press ",
                     };
                     expected.push((
@@ -837,7 +839,7 @@ mod tests {
                         own,
                         feedback,
                         events.to_string(),
-                        own.then_some(Some(editor)),
+                        check_focus.then_some(if own { editor } else { control }),
                     ));
                 }
             }

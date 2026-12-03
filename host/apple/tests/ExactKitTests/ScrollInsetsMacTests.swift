@@ -40,6 +40,11 @@ final class ScrollInsetsMacTests: XCTestCase {
         XCTAssertEqual(ScrollInsetsMac.insets(terms: .init(container: [false, true, true, true]), rows: rows, band: band).content[0], 0, "an ignored edge")
         XCTAssertEqual(ScrollInsetsMac.insets(terms: .init(), rows: rows, band: band, consumed: [8, 0, 0, 0]),
                        ScrollInsetsMac(content: [20, 0, 0, 0], scrollers: [8, 0, 0, 0]), "what a native layout clears, the scrollers still clear the band")
+        rows.verticalIndicator = [-4, -3, 0, 0]
+        XCTAssertEqual(ScrollInsetsMac.insets(terms: .init(), rows: rows, band: [0, 0, 0, 0]).scrollers, [-4, -3, 0, 0],
+                       "negative authored indicator insets are preserved when unbordered")
+        XCTAssertEqual(ScrollInsetsMac.insets(terms: .init(), rows: rows, band: [0, 0, 0, 0], mask: [6, 6, 0, 0]).scrollers, [6, 6, 0, 0],
+                       "a positive padding mask floors indicator insets")
     }
 
     /// A write turns AppKit's adjustment off, puts the content and the vertical scroller where D14 says

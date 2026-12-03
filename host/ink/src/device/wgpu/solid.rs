@@ -60,27 +60,66 @@ fn draw_rim(pass: &mut ::wgpu::RenderPass<'_>, s: Scissor, center: Scissor, inde
     pass.set_scissor_rect(s.x, s.y, s.width, s.height);
 }
 
-fn interior(i: &Instance, scissor: Scissor) -> Option<Scissor> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Sharp axis-aligned integer-pixel rect: every pixel inside `scissor` has
+    /// full coverage and every pixel outside has zero coverage, so `solid` alone
+    /// covers it with no `edge` rim draws.
+    Full(Scissor),
+    /// Rounded or fractional-edge rect with a sizeable saturated interior:
+    /// draw `solid` inside `center` and `edge` on the four rim strips.
+    Interior(Scissor),
+}
+
+fn interior(i: &Instance, scissor: Scissor) -> Option<Plan> {
     let [sx, skew_y, skew_x, sy, tx, ty] = i.xform;
     let [x, y, w, h] = i.rect;
-    if skew_x != 0. || skew_y != 0. || !(sx > 0. && sy > 0.) {
+    // shape_coverage clamps pixel = 1 / scale up to 1e-5; above ~1e5 scale,
+    // interior edges soften past one device pixel so stay on the edge shader.
+    if skew_x != 0. || skew_y != 0. || !(sx > 0. && sy > 0. && sx < 99_999. && sy < 99_999.) {
         return None;
     }
     let right = x + w;
     let bottom = y + h;
+    let d_left = sx * x + tx;
+    let d_top = sy * y + ty;
+    let d_right = sx * right + tx;
+    let d_bottom = sy * bottom + ty;
     let edges = [
-        x,
-        y,
-        right,
-        bottom,
-        tx,
-        ty,
-        sx * x + tx,
-        sy * y + ty,
-        sx * right + tx,
-        sy * bottom + ty,
+        x, y, right, bottom, tx, ty, d_left, d_top, d_right, d_bottom,
     ];
     if !edges.iter().all(|v| v.abs() < 32768.) || !i.radii.iter().all(|r| r.is_finite()) {
+        return None;
+    }
+    // Sharp axis-aligned rects whose transformed device edges are exact integers
+    // saturate every pixel inside and cover zero pixels outside, so the flat fill
+    // shader covers the entire clipped box with zero rim draws.
+    if w > 0.
+        && h > 0.
+        && i.radii == [0.; 4]
+        && d_left.fract() == 0.
+        && d_top.fract() == 0.
+        && d_right.fract() == 0.
+        && d_bottom.fract() == 0.
+    {
+        let left = d_left.max(0.) as u32;
+        let top = d_top.max(0.) as u32;
+        let right = d_right.max(0.) as u32;
+        let bottom = d_bottom.max(0.) as u32;
+        let full = scissor.intersect(Scissor {
+            x: left,
+            y: top,
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
+        });
+        if full.width == 0 || full.height == 0 {
+            return Some(Plan::Full(full));
+        }
+        // Match the interior split threshold (32px interior + 9px rim each side = 50px) so we
+        // never break instanced batching for small rects while replacing 5 draws with 1 on large ones.
+        if full.width >= 50 && full.height >= 50 {
+            return Some(Plan::Full(full));
+        }
         return None;
     }
     // Inside shape_coverage's saturated region, every pixel clears every corner
@@ -99,7 +138,7 @@ fn interior(i: &Instance, scissor: Scissor) -> Option<Scissor> {
         height: bottom.saturating_sub(top),
     });
     // Only split the instanced run to draw the interior and rim for sizeable fills.
-    (inner.width >= 32 && inner.height >= 32).then_some(inner)
+    (inner.width >= 32 && inner.height >= 32).then_some(Plan::Interior(inner))
 }
 
 pub(super) fn draw(
@@ -111,23 +150,78 @@ pub(super) fn draw(
     run: &[Instance],
 ) {
     let mut pending = start;
+    let mut on_solid = false;
+    let mut cur_scissor = s;
     for (index, instance) in (start..).zip(run) {
-        let Some(center) = interior(instance, s) else {
+        let Some(plan) = interior(instance, s) else {
+            if on_solid {
+                pass.set_pipeline(edge);
+                on_solid = false;
+            }
+            if cur_scissor != s {
+                pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+                cur_scissor = s;
+            }
             continue;
         };
         if pending < index {
+            if on_solid {
+                pass.set_pipeline(edge);
+                on_solid = false;
+            }
+            if cur_scissor != s {
+                pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+                cur_scissor = s;
+            }
             pass.draw(0..4, pending..index);
         }
-        pass.set_scissor_rect(center.x, center.y, center.width, center.height);
-        pass.set_pipeline(solid);
-        pass.draw(0..4, index..index + 1);
-        pass.set_pipeline(edge);
-        draw_rim(pass, s, center, index);
+        match plan {
+            Plan::Full(full) => {
+                if full.width > 0 && full.height > 0 {
+                    if cur_scissor != full {
+                        pass.set_scissor_rect(full.x, full.y, full.width, full.height);
+                        cur_scissor = full;
+                    }
+                    if !on_solid {
+                        pass.set_pipeline(solid);
+                        on_solid = true;
+                    }
+                    pass.draw(0..4, index..index + 1);
+                }
+            }
+            Plan::Interior(center) => {
+                if cur_scissor != center {
+                    pass.set_scissor_rect(center.x, center.y, center.width, center.height);
+                }
+                if !on_solid {
+                    pass.set_pipeline(solid);
+                }
+                pass.draw(0..4, index..index + 1);
+                pass.set_pipeline(edge);
+                on_solid = false;
+                draw_rim(pass, s, center, index);
+                cur_scissor = s;
+            }
+        }
         pending = index + 1;
     }
     let end = start + run.len() as u32;
     if pending < end {
+        if on_solid {
+            pass.set_pipeline(edge);
+            on_solid = false;
+        }
+        if cur_scissor != s {
+            pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+            cur_scissor = s;
+        }
         pass.draw(0..4, pending..end);
+    }
+    if on_solid {
+        pass.set_pipeline(edge);
+    }
+    if cur_scissor != s {
+        pass.set_scissor_rect(s.x, s.y, s.width, s.height);
     }
 }
 
@@ -183,6 +277,26 @@ fn solid_interiors_match_the_edge_shader_on_the_whole_frame() {
             true,
         ),
         (
+            8.,
+            8.,
+            60.,
+            60.,
+            [0.; 4],
+            [1.5, 0., 0., 1.5, 0., 0.],
+            [0.15, 0.45, 0.3, 0.8],
+            true,
+        ),
+        (
+            200.,
+            200.,
+            80.,
+            80.,
+            [0.; 4],
+            [1., 0., 0., 1., 0., 0.],
+            [0.8, 0.2, 0.1, 1.0],
+            true,
+        ),
+        (
             1.25,
             2.625,
             122.,
@@ -220,6 +334,16 @@ fn solid_interiors_match_the_edge_shader_on_the_whole_frame() {
             [7.; 4],
             [1., 0., 0., 1., 0., 0.],
             [0.1, 0., 0.2, 0.3],
+            false,
+        ),
+        (
+            0.,
+            0.,
+            0.001,
+            0.001,
+            [0.; 4],
+            [200_000., 0., 0., 200_000., 0., 0.],
+            [0.6, 0.2, 0.4, 0.9],
             false,
         ),
     ] {

@@ -50,7 +50,8 @@ struct HeaderFamily {
             } else {
                 let index = Self.itemAttributes.firstIndex(of: path)!
                 let normalPath = Self.itemAttributes[index - index % 4]
-                normal = Self.stock[keyPath: normalPath][.font] as? UIFont ?? HeaderShape.Item.titleFont(bold: false)
+                normal = Self.stock[keyPath: normalPath][.font] as? UIFont
+                    ?? HeaderShape.Item.titleFont(traits.modifyingTraits { $0.legibilityWeight = .regular })
             }
             var source = normal.withSize(size)
             if traits.legibilityWeight == .bold {

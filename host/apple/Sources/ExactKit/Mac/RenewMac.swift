@@ -156,17 +156,20 @@ extension NodeView {
         sv.liveScrolling = false
         sv.snapDropsMomentum = false; sv.wheelAt = 0
         sv.snapSettling = false
+        ScrollInsetsMac.clearPendingMove(sv)
         sv.contentShift = .zero
         contentOrigin = .zero
         sv.documentView?.setBoundsOrigin(.zero)
-        guard clip.bounds.origin != .zero || easing else { return }
+        let inset = sv.contentInsets, z = max(sv.magnification, 0.01)
+        let start = NSPoint(x: -inset.left / z, y: -inset.top / z)
+        guard clip.bounds.origin != start || easing else { return }
         let center = NotificationCenter.default
         center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: clip)
         if easing {
             // A snap's ease is an animation of the bounds: one of no length replaces it.
-            NSAnimationContext.runAnimationGroup { context in context.duration = 0; clip.animator().setBoundsOrigin(.zero) }
+            NSAnimationContext.runAnimationGroup { context in context.duration = 0; clip.animator().setBoundsOrigin(start) }
         }
-        clip.scroll(to: .zero)
+        clip.scroll(to: start)
         sv.reflectScrolledClipView(clip)
         center.addObserver(self, selector: #selector(clipScrolled), name: NSView.boundsDidChangeNotification, object: clip)
         presenter?.onScrolled?(id, 0, 0)

@@ -678,9 +678,11 @@ package final class Presenter {
         let finishActivation = views[id].flatMap(navigation.beginSearchActivation)
         defer { finishActivation?() }
         pressHeld = held; pressPoint = at.map(client); defer { pressHeld = ""; pressPoint = nil }
-        if let node = views[id], let url = node.defaultLink, node.activateLink(url, bubbled: bubbled) { return }
         let original = views[id]
-        dispatchPressHandler(id, from: original)
+        // A link takes its press, followed or not: no `press` above it hears
+        if let original, let url = original.defaultLink {
+            if original.activateLink(url, bubbled: bubbled) { return }
+        } else { dispatchPressHandler(id, from: original) }
         if let original, views[id] === original { menus.invoke(original, bubbled: bubbled) }
     }
     package func change(_ id: UInt32, _ value: String) { send(id) { [self] in onChange?(id, value) } }

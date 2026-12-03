@@ -69,4 +69,25 @@ final class RouteFollowTests: XCTestCase {
         XCTAssertTrue(session.follow("#keys"))
         XCTAssertEqual(delegate.opened, ["#keys", "#keys"])
     }
+
+    /// A link takes its press whether or not its `href` is followed, so a `press` above it hears none
+    /// (docs/contract-grammar.md, "`press` is DOM's `click` stopped at its handler"). This session has no
+    /// plan, so nothing follows the link.
+    func testALinkThatFollowsNothingStillTakesItsPress() {
+        let session = ExactApp.shared.makeSession(label: "link-takes-press")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["press"]],
+            ["op": "create", "id": 2, "kind": "button", "props": ["href": "/history"]],
+            ["op": "create", "id": 3, "kind": "button"],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+        ]))
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+        p.press(2)
+        XCTAssertEqual(pressed, [], "the link")
+        p.press(3)
+        XCTAssertEqual(pressed, [1], "a button with no press of its own presses the box")
+    }
 }

@@ -8456,10 +8456,12 @@ or its route says `navigationBar="none"`. Routes that all withhold their bars be
 history retains a toolbar bring none; an authored toolbar or sidebar can still
 supply one. With no toolbar of the session's own, `"display_override": ["window-controls-overlay"]`
 in `app.json` gives the page the platform's tall title row and its title-bar area,
-routes or not. In that row the page's presses are its own and its empty ground drags the
-window. With `viewport-fit="cover"` and no toolbar, AppKit leaves a standard native button
-outside the title bar's drag region. A painted pressable can still lie inside it, even
-with `app-region="no-drag"`. The Mac agent reports `windowDrag=true` when it taps there.
+routes or not. The row's empty ground drags the window. Under the title bar, in that row
+or under `viewport-fit="cover"` alone, a standard native button never moves the window.
+On macOS 27 a click presses a box the page paints there (inside an `app-region="drag"`
+region, once the box says `no-drag`), and a drag from it moves the window and presses
+nothing, `no-drag` or not; a report on macOS 26.6 has the click lost without the row.
+The Mac agent refuses a held contact's `move` from there.
 Elsewhere the area is undefined, so give it a fallback (`contract vocab titlebar-area`). Unsupported: `em`, a unitless number where a length goes
 (write `0px`, not `0`), a `var()` naming neither a design token nor one of those four, more than 32 values or 32 levels (LLP 1001 §2,
 "Comparisons").

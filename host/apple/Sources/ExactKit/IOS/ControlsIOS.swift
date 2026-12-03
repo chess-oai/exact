@@ -68,6 +68,19 @@ package final class ControlHost: NSObject {
     /// The kinds other than a native button.
     lazy var family: any ControlKinding = ControlLink.make?(self) ?? NoControlKinds()
 
+    #if os(iOS)
+    /// A readout's item has another tint in its bar, or the readout left its item: its spinners take
+    /// their tint and colour again (`syncProgress`). After the batch being applied, whose views that
+    /// pass reads, and not in a reset, which has emptied `spinners` while the old tree's nodes are
+    /// still indexed.
+    package func barReadoutChanged() {
+        presenter.afterBatch { [weak self] in
+            guard let self, !presenter.resetting else { return }
+            family.syncProgress()
+        }
+    }
+    #endif
+
     /// The control the node shows, made (or remade, when its kind changes).
     private func control(for node: NodeView) -> UIControl {
         let kind = ControlKinds.kind(node.props)

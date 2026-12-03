@@ -663,7 +663,9 @@ fn compute_inner(
     }
 
     // 1. Generate items
-    let mut items = generate_item_list(tree, node_id, container_content_box_size, justify_items, direction);
+    // EXACT PATCH 99: reuse pooled `BlockItem` scratch buffers across block layouts (as Patch 4 does for flex).
+    let mut items = block_item_scratch::Scratch::take();
+    let item_flags = generate_item_list(tree, node_id, container_content_box_size, justify_items, direction, &mut items);
 
     // 2. Compute container width
     let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
@@ -674,14 +676,16 @@ fn compute_inner(
     });
 
     // EXACT PATCH 78: the items' keyword bounds, now that the width they stretch to is known.
-    let inner_width = container_outer_width - content_box_inset.horizontal_axis_sum();
-    for item in items.iter_mut().filter(|item| item.keyword_bounds) {
-        let margins = item.margin.resolve_or_zero(Some(inner_width), |val, basis| tree.calc(val, basis));
-        let stretch = f32_max(inner_width - margins.horizontal_axis_sum(), 0.0);
-        let (min, max) =
-            keyword_bounds(tree, item.node_id, container_content_box_size, item.size, AvailableSpace::Definite(stretch));
-        item.min_size = item.min_size.or(min);
-        item.max_size = item.max_size.or(max);
+    if item_flags.has_keyword_bounds {
+        let inner_width = container_outer_width - content_box_inset.horizontal_axis_sum();
+        for item in items.iter_mut().filter(|item| item.keyword_bounds) {
+            let margins = item.margin.resolve_or_zero(Some(inner_width), |val, basis| tree.calc(val, basis));
+            let stretch = f32_max(inner_width - margins.horizontal_axis_sum(), 0.0);
+            let (min, max) =
+                keyword_bounds(tree, item.node_id, container_content_box_size, item.size, AvailableSpace::Definite(stretch));
+            item.min_size = item.min_size.or(min);
+            item.max_size = item.max_size.or(max);
+        }
     }
 
     // Short-circuit if computing size and both dimensions known
@@ -904,30 +908,34 @@ fn compute_inner(
     }
 
     // 4. Layout absolutely positioned children
-    let absolute_position_inset = resolved_border + scrollbar_gutter;
-    let absolute_position_area = final_outer_size - absolute_position_inset.sum_axes();
-    let absolute_position_offset = Point { x: absolute_position_inset.left, y: absolute_position_inset.top };
-    let clearance = tree.get_core_container_style(node_id).absolute_clearance();
-    let absolute_overflow_rect = perform_absolute_layout_on_absolute_children(
-        tree,
-        node_id,
-        &items,
-        AbsolutePass {
-            area_size: absolute_position_area,
-            area_offset: absolute_position_offset,
-            clearance,
-            direction,
-            sizing_mode: SizingMode::ContentSize,
-            #[cfg(feature = "content_size")]
-            is_scroll_container,
-            #[cfg(feature = "content_size")]
-            reversed: Point { x: direction.is_rtl(), y: false },
-        },
-        Line {
-            start: resolved_content_box_inset.left,
-            end: container_outer_width - resolved_content_box_inset.right,
-        },
-    );
+    let absolute_overflow_rect = if item_flags.has_out_of_flow || tree.hoisted_absolute_count(node_id) > 0 {
+        let absolute_position_inset = resolved_border + scrollbar_gutter;
+        let absolute_position_area = final_outer_size - absolute_position_inset.sum_axes();
+        let absolute_position_offset = Point { x: absolute_position_inset.left, y: absolute_position_inset.top };
+        let clearance = tree.get_core_container_style(node_id).absolute_clearance();
+        perform_absolute_layout_on_absolute_children(
+            tree,
+            node_id,
+            &items,
+            AbsolutePass {
+                area_size: absolute_position_area,
+                area_offset: absolute_position_offset,
+                clearance,
+                direction,
+                sizing_mode: SizingMode::ContentSize,
+                #[cfg(feature = "content_size")]
+                is_scroll_container,
+                #[cfg(feature = "content_size")]
+                reversed: Point { x: direction.is_rtl(), y: false },
+            },
+            Line {
+                start: resolved_content_box_inset.left,
+                end: container_outer_width - resolved_content_box_inset.right,
+            },
+        )
+    } else {
+        Rect::ZERO
+    };
 
     #[cfg(feature = "content_size")]
     {
@@ -958,28 +966,124 @@ fn compute_inner(
     }
 
     // 5. Perform hidden layout on hidden children
-    let len = tree.child_count(node_id);
-    for order in 0..len {
-        let child = tree.get_child_id(node_id, order);
-        let child_style = tree.get_block_child_style(child);
-        if child_style.box_generation_mode() == BoxGenerationMode::None {
-            drop(child_style);
-            tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
-            tree.perform_child_layout(
-                child,
-                Size::NONE,
-                Size::NONE,
-                Size::MAX_CONTENT,
-                SizingMode::InherentSize,
-                Line::FALSE,
-            );
+    if item_flags.has_hidden {
+        let len = tree.child_count(node_id);
+        for order in 0..len {
+            let child = tree.get_child_id(node_id, order);
+            let child_style = tree.get_block_child_style(child);
+            if child_style.box_generation_mode() == BoxGenerationMode::None {
+                drop(child_style);
+                tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
+                tree.perform_child_layout(
+                    child,
+                    Size::NONE,
+                    Size::NONE,
+                    Size::MAX_CONTENT,
+                    SizingMode::InherentSize,
+                    Line::FALSE,
+                );
+            }
         }
     }
 
     output
 }
 
-/// Create a `Vec` of `BlockItem` structs where each item in the `Vec` represents a child of the current node
+// EXACT PATCH 99: thread-local pool of reusable `BlockItem` scratch buffers,
+// mirroring Patch 4's `flex_item_scratch` pool in `compute/flexbox.rs`.
+#[cfg(feature = "std")]
+mod block_item_scratch {
+    use super::BlockItem;
+    use crate::util::sys::Vec;
+    use core::cell::RefCell;
+    use core::ops::{Deref, DerefMut};
+
+    const MAX_POOLED_BUFFERS: usize = 32;
+
+    std::thread_local! {
+        static POOL: RefCell<Vec<Vec<BlockItem>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Scratch(Option<Vec<BlockItem>>);
+
+    impl Scratch {
+        #[inline]
+        pub(super) fn take() -> Self {
+            let buffer = POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_default();
+            Self(Some(buffer))
+        }
+    }
+
+    impl Deref for Scratch {
+        type Target = Vec<BlockItem>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().expect("block item scratch buffer is live until drop")
+        }
+    }
+
+    impl DerefMut for Scratch {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.0.as_mut().expect("block item scratch buffer is live until drop")
+        }
+    }
+
+    impl Drop for Scratch {
+        #[inline]
+        fn drop(&mut self) {
+            if let Some(mut buffer) = self.0.take() {
+                buffer.clear();
+                POOL.with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < MAX_POOLED_BUFFERS {
+                        pool.push(buffer);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod block_item_scratch {
+    use super::BlockItem;
+    use crate::util::sys::Vec;
+    use core::ops::{Deref, DerefMut};
+
+    pub(super) struct Scratch(Vec<BlockItem>);
+
+    impl Scratch {
+        #[inline]
+        pub(super) fn take() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    impl Deref for Scratch {
+        type Target = Vec<BlockItem>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl DerefMut for Scratch {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct BlockItemFlags {
+    has_keyword_bounds: bool,
+    has_out_of_flow: bool,
+    has_hidden: bool,
+}
+
+/// Populate `out` with `BlockItem` structs where each item represents a non-hidden child of `node`.
 #[inline]
 fn generate_item_list(
     tree: &impl LayoutBlockContainer,
@@ -987,128 +1091,138 @@ fn generate_item_list(
     node_inner_size: Size<Option<f32>>,
     justify_items: JustifyItems,
     direction: Direction,
-) -> Vec<BlockItem> {
+    out: &mut Vec<BlockItem>,
+) -> BlockItemFlags {
     let parent_justify = (justify_items.keyword != AlignItemsKeyword::Normal).then_some(justify_items);
-    // EXACT PATCH 90: sized once; the filter hides the length from `collect`.
-    let mut items = new_vec_with_capacity(tree.child_count(node));
-    items.extend(tree.child_ids(node)
-        .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
-        .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
-        .enumerate()
-        .map(|(order, (child_node_id, child_style))| {
-            // EXACT PATCH 10: percentage padding and border widths refer to the
-            // containing block's inline size on every side (CSS Box Model 3 §4),
-            // as the item's own layout and the flex and grid algorithms resolve them.
-            let padding =
-                child_style.padding().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
-            let border =
-                child_style.border().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
-            let pb_sum = (padding + border).sum_axes();
-            let box_sizing_adjustment =
-                if child_style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
-            // EXACT PATCH 12: the size styles through the ratio (`compute::ratio`).
-            let resolve = |s: Size<Option<f32>>| s.maybe_add(box_sizing_adjustment);
-            let (size, min_size, max_size) = sizes_through_ratio(
+    let mut flags = BlockItemFlags::default();
+    out.clear();
+    out.reserve(tree.child_count(node));
+    let mut order = 0u32;
+    for child_node_id in tree.child_ids(node) {
+        let child_style = tree.get_block_child_style(child_node_id);
+        if child_style.box_generation_mode() == BoxGenerationMode::None {
+            flags.has_hidden = true;
+            continue;
+        }
+        // EXACT PATCH 10: percentage padding and border widths refer to the
+        // containing block's inline size on every side (CSS Box Model 3 §4),
+        // as the item's own layout and the flex and grid algorithms resolve them.
+        let padding =
+            child_style.padding().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
+        let border =
+            child_style.border().resolve_or_zero(node_inner_size.width, |val, basis| tree.calc(val, basis));
+        let pb_sum = (padding + border).sum_axes();
+        let box_sizing_adjustment =
+            if child_style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+        // EXACT PATCH 12: the size styles through the ratio (`compute::ratio`).
+        let resolve = |s: Size<Option<f32>>| s.maybe_add(box_sizing_adjustment);
+        let (size, min_size, max_size) = sizes_through_ratio(
+            &child_style,
+            pb_sum,
+            resolve(child_style.size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))),
+            crate::compute::content_min(
+                resolve(child_style.min_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))),
                 &child_style,
                 pb_sum,
-                resolve(child_style.size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))),
-                crate::compute::content_min(
-                    resolve(child_style.min_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))),
-                    &child_style,
-                    pb_sum,
-                ),
-                resolve(child_style.max_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))),
-            );
+            ),
+            resolve(child_style.max_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))),
+        );
 
-            let position = child_style.position();
-            let overflow = child_style.overflow();
+        let position = child_style.position();
+        let is_out_of_flow = position.is_out_of_flow();
+        flags.has_out_of_flow |= is_out_of_flow;
+        let overflow = child_style.overflow();
 
-            #[cfg(feature = "float_layout")]
-            let float = child_style.float();
-            #[cfg(feature = "float_layout")]
-            let is_not_floated = float == Float::None;
+        #[cfg(feature = "float_layout")]
+        let float = child_style.float();
+        #[cfg(feature = "float_layout")]
+        let is_not_floated = float == Float::None;
 
-            #[cfg(not(feature = "float_layout"))]
-            let is_not_floated = true;
+        #[cfg(not(feature = "float_layout"))]
+        let is_not_floated = true;
 
-            let is_block = child_style.is_block();
-            let is_table = child_style.is_table();
-            let is_replaced = child_style.is_compressible_replaced();
-            let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
-            let contain = child_style.contain();
+        let is_block = child_style.is_block();
+        let is_table = child_style.is_table();
+        let is_replaced = child_style.is_compressible_replaced();
+        let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+        let contain = child_style.contain();
 
-            let is_in_same_bfc: bool = is_block
-                && !is_table
-                && !position.is_out_of_flow()
-                && is_not_floated
-                && !is_scroll_container
-                && !contain.establishes_independent_formatting_context()
-                && child_style.align_content().keyword == AlignContentKeyword::Normal;
+        let is_in_same_bfc: bool = is_block
+            && !is_table
+            && !is_out_of_flow
+            && is_not_floated
+            && !is_scroll_container
+            && !contain.establishes_independent_formatting_context()
+            && child_style.align_content().keyword == AlignContentKeyword::Normal;
 
-            BlockItem {
-                node_id: child_node_id,
-                order: order as u32,
-                // Patch 66. The web hosts write `justify-self: start` over a canvas and an
-                // indeterminate progress except where this alignment applies
-                // (host/web/src/sized_css.rs `aligns`; host/web-js/src/sized.rs, its static CSS
-                // and bound writers): a change to which `justify-items` values align a block
-                // child changes them too.
-                justify_self: child_style
-                    .justify_self()
-                    .or_else(|| {
-                        parent_justify.map(|mut alignment| {
-                            // Chrome applies overflow safety only from the absolute child's own alignment.
-                            if position.is_out_of_flow() {
-                                alignment.safety = AlignmentSafety::Unsafe;
-                            }
-                            alignment
-                        })
-                    })
-                    .filter(|alignment| alignment.keyword != AlignItemsKeyword::Normal)
-                    .map(|mut alignment| {
-                        // Chrome's block static-position path treats left/right as inline start/end.
-                        if position.is_out_of_flow() {
-                            alignment.keyword = match alignment.keyword {
-                                AlignItemsKeyword::Left => AlignItemsKeyword::Start,
-                                AlignItemsKeyword::Right => AlignItemsKeyword::End,
-                                keyword => keyword,
-                            };
+        let keyword_bounds = has_keyword_bounds(child_style.min_size(), child_style.max_size());
+        flags.has_keyword_bounds |= keyword_bounds;
+
+        out.push(BlockItem {
+            node_id: child_node_id,
+            order,
+            // Patch 66. The web hosts write `justify-self: start` over a canvas and an
+            // indeterminate progress except where this alignment applies
+            // (host/web/src/sized_css.rs `aligns`; host/web-js/src/sized.rs, its static CSS
+            // and bound writers): a change to which `justify-items` values align a block
+            // child changes them too.
+            justify_self: child_style
+                .justify_self()
+                .or_else(|| {
+                    parent_justify.map(|mut alignment| {
+                        // Chrome applies overflow safety only from the absolute child's own alignment.
+                        if is_out_of_flow {
+                            alignment.safety = AlignmentSafety::Unsafe;
                         }
-                        alignment.resolve_self_relative(child_style.direction(), direction, true)
-                    }),
-                is_table,
-                is_replaced,
-                is_in_same_bfc,
-                #[cfg(feature = "float_layout")]
-                float,
-                #[cfg(feature = "float_layout")]
-                clear: child_style.clear(),
-                size_style: child_style.size(),
-                size,
-                min_size,
-                max_size,
-                has_ratio: child_style.aspect_ratio().is_some(),
-                keyword_bounds: has_keyword_bounds(child_style.min_size(), child_style.max_size()),
-                overflow,
-                contain,
-                scrollbar_width: child_style.scrollbar_width(),
-                position,
-                inset: child_style.inset(),
-                margin: child_style.margin(),
-                padding,
-                border,
-                padding_border_sum: pb_sum,
+                        alignment
+                    })
+                })
+                .filter(|alignment| alignment.keyword != AlignItemsKeyword::Normal)
+                .map(|mut alignment| {
+                    // Chrome's block static-position path treats left/right as inline start/end.
+                    if is_out_of_flow {
+                        alignment.keyword = match alignment.keyword {
+                            AlignItemsKeyword::Left => AlignItemsKeyword::Start,
+                            AlignItemsKeyword::Right => AlignItemsKeyword::End,
+                            keyword => keyword,
+                        };
+                    }
+                    alignment.resolve_self_relative(child_style.direction(), direction, true)
+                }),
+            is_table,
+            is_replaced,
+            is_in_same_bfc,
+            #[cfg(feature = "float_layout")]
+            float,
+            #[cfg(feature = "float_layout")]
+            clear: child_style.clear(),
+            size_style: child_style.size(),
+            size,
+            min_size,
+            max_size,
+            has_ratio: child_style.aspect_ratio().is_some(),
+            keyword_bounds,
+            overflow,
+            contain,
+            scrollbar_width: child_style.scrollbar_width(),
+            position,
+            inset: child_style.inset(),
+            margin: child_style.margin(),
+            padding,
+            border,
+            padding_border_sum: pb_sum,
 
-                // Fields to be computed later (for now we initialise with dummy values)
-                computed_size: Size::zero(),
-                static_position: Point::zero(),
-                relative_offset: Point::zero(),
-                collapsed_y_margin: Line { start: 0.0, end: 0.0 },
-                can_be_collapsed_through: false,
-                final_layout: None,
-            }
-        }));
-    items
+            // Fields to be computed later (for now we initialise with dummy values)
+            computed_size: Size::zero(),
+            static_position: Point::zero(),
+            relative_offset: Point::zero(),
+            collapsed_y_margin: Line { start: 0.0, end: 0.0 },
+            can_be_collapsed_through: false,
+            final_layout: None,
+        });
+        order += 1;
+    }
+    flags
 }
 
 /// Resolve the `stretch` sizing keyword for an item's height style. In the block axis the

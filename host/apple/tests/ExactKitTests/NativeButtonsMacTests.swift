@@ -211,6 +211,30 @@ final class NativeButtonsMacTests: XCTestCase {
         XCTAssertEqual(ink(painted), NSColor(srgbRed: 0, green: 128 / 255, blue: 0, alpha: 1))
     }
 
+    /// A hatch's `isEnabled = false` holds through a redraw for the accent alone. The author's `disabled` still
+    /// decides it when that changes (LLP 1115: what the author writes wins).
+    func testAHatchDisabledButtonStaysDisabledWhenOnlyItsAccentChanges() throws {
+        func style(_ accent: [Int]) -> [String: Any] {
+            ["appearance": "auto", "text_color": [0, 0, 0, 255], "accent_color": accent, "written": ["accent_color"]]
+        }
+        var ops = native(2)
+        ops[0]["style"] = style([97, 85, 245, 255])
+        let p = presenter(box(1) + ops + [["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]]],
+                          faces: [2: face("Go", macos: "push-accent", style: "filled")])
+        let button = try XCTUnwrap(p.controls.controls[2] as? NativeButtonMac)
+        let indigo = button.bezelColor
+        button.isEnabled = false
+        p.apply(wireBatch([["op": "style", "id": 2, "style": style([255, 141, 40, 255])]]))
+        XCTAssertNotEqual(button.bezelColor, indigo, "the new accent redrew the face")
+        XCTAssertFalse(button.isEnabled)
+        XCTAssertFalse(button.isAccessibilityEnabled())
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["disabled": "false"]]]))
+        XCTAssertTrue(button.isEnabled, "a `disabled` the author writes afterwards decides it again")
+        XCTAssertTrue(button.isAccessibilityEnabled())
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["disabled": "true"]]]))
+        XCTAssertFalse(button.isEnabled)
+    }
+
     /// The role has AppKit's manners with it: an `NSButton` takes the click that brings its
     /// window forward, and one with `hasDestructiveAction` does not (measured on macOS 27.0.1),
     /// so a person's first click on a window behind never presses Delete. The agent's window is

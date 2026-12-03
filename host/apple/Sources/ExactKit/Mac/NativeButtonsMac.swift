@@ -122,7 +122,8 @@ final class NativeButtonMac: NSButton {
         var accent: NSColor?
         var destructive: Bool
         var red: Bool
-        var enabled: Bool
+        /// The author's `disabled`, as written: none and `false` both leave the button enabled.
+        var disabled: String?
         var label: String?
         var testId: String?
         var selected: Bool
@@ -140,7 +141,7 @@ final class NativeButtonMac: NSButton {
             face.rows.subtitle["written"] = nil; theirs.rows.subtitle["written"] = nil
             face.rows.symbol["written"] = nil; theirs.rows.symbol["written"] = nil
             return face == theirs && accent == other.accent && destructive == other.destructive && red == other.red
-                && enabled == other.enabled && appearance == other.appearance
+                && disabled == other.disabled && appearance == other.appearance
         }
     }
     var written: Written?
@@ -437,7 +438,9 @@ extension ControlHost {
     }
 
     /// Its look, face, accent, enabled state and accessibility, written only
-    /// when one of them changes.
+    /// when one of them changes. The enabled state is written only when the
+    /// author's `disabled` changes, so a hatch's `isEnabled` holds through a
+    /// redraw; a new button has none and is enabled.
     func configureNative(_ button: NativeButtonMac, _ owner: NodeView, accent: NSColor?) {
         defer { button.written?.active.present(on: owner, down: button.isEnabled && button.cell?.isHighlighted == true) }
         let face = self.face(owner.id)
@@ -448,7 +451,7 @@ extension ControlHost {
         let red = destructive && !owner.wrote("accent_color")
         let accent = red ? NSColor.systemRed : accent
         let written = NativeButtonMac.Written(
-            face: face, active: NativeButtonState(owner), accent: accent, destructive: destructive, red: red, enabled: !owner.disabled,
+            face: face, active: NativeButtonState(owner), accent: accent, destructive: destructive, red: red, disabled: owner.props["disabled"],
             label: owner.authoredLabel ?? face.title, testId: owner.props["testId"],
             selected: owner.props["accessibilitySelected"] == "true" || owner.checkedRole.map { $0.role == "radio" && $0.checked } == true,
             expanded: owner.props["accessibilityExpanded"],
@@ -462,10 +465,11 @@ extension ControlHost {
             presenter.session?.log("buttonStyle `\(face.style ?? "")` is not a button style; drawing bordered")
         }
         let redraw = button.written.map { !$0.draws(as: written) } ?? true
+        let disables = button.written?.disabled != written.disabled
         button.written = written
         if redraw {
             let (look, glass) = button.configureBase {
-                button.isEnabled = written.enabled
+                if disables { button.isEnabled = !owner.disabled }
                 return ButtonConfigurationMac.apply(face, to: button, appearance: owner.effectiveAppearance, accent: accent, destructive: destructive, red: red)
             }
             button.drawn = look

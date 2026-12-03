@@ -83,6 +83,62 @@ fn a_mouse_click_on_a_moved_button_presses_its_declaration() {
 }
 
 #[test]
+fn a_portal_press_reaches_its_declaration_and_follows_the_link_where_shown() {
+    const URL: &str = "https://example.com/portal";
+    let link = format!("link href=\"{URL}\"");
+    for (shown, declared, follows) in [(link.as_str(), "box", true), ("box", link.as_str(), false)]
+    {
+        let plan = crate::test_plan(&format!(
+            r#"component App
+  state log = ""
+  action note
+    log = "P"
+  view
+    column width=400 height=400
+      {shown}
+        column
+          box id="host" testId="host" width=200 height=100
+      column press=note
+        {declared}
+          column
+            column portal="host"
+              button "Moved" testId="moved" width=80 height=40
+"#
+        ));
+        for mouse in [false, true] {
+            let (mut p, error) = Presenter::boot_with(
+                &plan,
+                NoData,
+                (400., 400.),
+                1.,
+                PathBuf::new(),
+                PainterChoice::Cpu,
+            )
+            .unwrap();
+            assert_eq!(error, None);
+            let followed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = followed.clone();
+            p.set_url_opener(move |url| {
+                assert_eq!(url, URL);
+                seen.set(true);
+                Ok(())
+            });
+            let moved = named(&p, "moved");
+            assert!(p.is_inside(moved, named(&p, "host")));
+            let (x, y) = p.box_of(moved).unwrap().center();
+            if mouse {
+                let hit = p.hit(x, y).unwrap();
+                p.press_hit_after_down(hit, (x, y), 0., Some(None), true);
+            } else {
+                p.press_at(x, y, 0.);
+            }
+            assert_eq!(log(&p), "P", "shown in {shown}, mouse: {mouse}");
+            assert_eq!(followed.get(), follows, "shown in {shown}, mouse: {mouse}");
+        }
+    }
+}
+
+#[test]
 fn a_key_at_a_moved_button_reaches_its_declaration() {
     let mut p = presenter();
     p.key_event_at(

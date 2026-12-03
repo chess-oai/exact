@@ -22,6 +22,7 @@ import ExactKit
 final class HostedStand: UIView, HoldsBarReadout {
     /// The element's parent in the authored tree.
     weak var parent: NodeView?
+    var barTint: UIColor { (superview as? HostedItemView)?.barTint ?? tintColor }
 
     /// Whatever takes the element out, its item first keeps a picture of it.
     override func willRemoveSubview(_ subview: UIView) {
@@ -30,10 +31,37 @@ final class HostedStand: UIView, HoldsBarReadout {
     }
 }
 
+/// Reads the tint a readout's item has in its bar. Hidden, and never dimmed (`.normal`), so its
+/// `tintColor` is the one the item inherits as it was before UIKit greyed the bar behind an alert.
+private final class BarTintView: UIView {
+    /// In a window, its tint changed or it entered the window.
+    var changed: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        isHidden = true
+        tintAdjustmentMode = .normal
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        if window != nil { changed?() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { changed?() }
+    }
+}
+
 /// A readout's custom view: the element at its laid-out size.
 final class HostedItemView: UIView {
     let stand = HostedStand()
     let node: NodeView
+    private let tint = BarTintView()
+    /// The tint the item has in its bar, undimmed.
+    var barTint: UIColor { tint.tintColor }
     /// The element's laid-out size as last shown: its frame's far edges in
     /// the block. The bridge sends no margins, so a trailing or bottom
     /// margin is not kept (LLP 1141.004 D3).
@@ -59,6 +87,8 @@ final class HostedItemView: UIView {
         NSLayoutConstraint.activate([width, height])
         stand.parent = parent
         addSubview(stand)
+        addSubview(tint)
+        tint.changed = { [weak node] in node?.presenter?.controls.barReadoutChanged() }
         if let presenter = node.presenter { relay = MountRelay(presenter, mount: self) }
         // A bar item stays bar-sized at the accessibility text sizes, where a long press shows it
         // larger (LLP 1141.004 D3); UIKit shows the viewer only at those sizes.
@@ -384,6 +414,8 @@ final class BarHosted: LiftedNodes {
         if node.superview === entry.view.stand {
             if let parent, presenter.views[parent.id] === parent, presenter.views[node.id] === node {
                 putBack(node, into: parent)
+                // A spinner in it is the page's again
+                presenter.controls.barReadoutChanged()
             } else {
                 node.removeFromSuperview()
             }

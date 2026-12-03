@@ -39,9 +39,10 @@ pub(super) fn determine_flex_base_size(
     let dir = constants.dir;
 
     for child in flex_items.iter_mut() {
-        let child_style = tree.get_flexbox_child_style(child.node);
-        let ratio = Ratio::of(&child_style, (child.padding + child.border).sum_axes());
-        let replaced_ratio = ratio.filter(|_| child_style.is_compressible_replaced());
+        let ratio = child.aspect_ratio.and_then(|_| {
+            Ratio::of(&tree.get_flexbox_child_style(child.node), (child.padding + child.border).sum_axes())
+        });
+        let replaced_ratio = ratio.filter(|_| child.is_compressible_replaced);
 
         // Parent size for child sizing
         let cross_axis_parent_size = constants.node_inner_size.cross(dir);
@@ -52,9 +53,15 @@ pub(super) fn determine_flex_base_size(
         // https://github.com/w3c/csswg-drafts/issues/10997
         let cross_axis_margin_sum = child.margin.cross_axis_sum(dir);
         // EXACT PATCH 12: never into a dimension the item sizes itself.
-        let sized = child.size_style.map(|d| !d.is_auto());
-        let transferred_min_size = transfer_into_unsized(child.min_size, ratio, sized);
-        let transferred_max_size = transfer_into_unsized(child.max_size, ratio, sized);
+        let (transferred_min_size, transferred_max_size) = if ratio.is_some() {
+            let sized = child.size_style.map(|d| !d.is_auto());
+            (
+                transfer_into_unsized(child.min_size, ratio, sized),
+                transfer_into_unsized(child.max_size, ratio, sized),
+            )
+        } else {
+            (child.min_size, child.max_size)
+        };
         let child_min_cross = transferred_min_size.cross(dir).maybe_add(cross_axis_margin_sum);
         let child_max_cross = transferred_max_size.cross(dir).maybe_add(cross_axis_margin_sum);
 
@@ -114,13 +121,13 @@ pub(super) fn determine_flex_base_size(
             child_known_dimensions
         };
 
-        let box_sizing_adjustment = child.box_sizing_adjustment(&child_style).main(dir);
+        let box_sizing_adjustment = child.box_sizing_adjustment().main(dir);
         // Percentage flex basis values resolve against the container's inner main size, but only
         // if that size is definite. A known main size which is derived from the container's own
         // content is treated as indefinite here.
         let percent_resolution_main_size =
             if constants.known_main_size_is_definite { constants.node_inner_size.main(dir) } else { None };
-        let flex_basis_style = child_style.flex_basis();
+        let flex_basis_style = child.flex_basis_style;
         let flex_basis = flex_basis_style
             .maybe_resolve(percent_resolution_main_size, |val, basis| tree.calc(val, basis))
             .maybe_add(box_sizing_adjustment);
@@ -129,8 +136,6 @@ pub(super) fn determine_flex_base_size(
         child.used_flex_basis_is_definite = flex_basis.is_some()
             || (flex_basis_style.is_auto() && child.size_style.main(dir)
                 .maybe_resolve(percent_resolution_main_size, |val, basis| tree.calc(val, basis)).is_some());
-
-        drop(child_style);
 
         // EXACT PATCH 28: CSS Flexbox §9.2 3E measures an indefinite auto
         // cross size at fit-content before determining a column item's main
@@ -143,7 +148,7 @@ pub(super) fn determine_flex_base_size(
                 if !dir.is_row()
                     && provisional_cross_removed.cross(dir).is_none()
                     && child.size_style.cross(dir).is_auto()
-                    && !tree.get_flexbox_child_style(child.node).is_compressible_replaced() =>
+                    && !child.is_compressible_replaced =>
             {
                 Some(available)
             }
@@ -1017,10 +1022,12 @@ pub(super) fn determine_container_main_size(
 
                                 // A known cross size is transferred through the item's aspect-ratio
                                 // and floors the measured content size
-                                let ratio = Ratio::of(
-                                    &tree.get_flexbox_child_style(item.node),
-                                    (item.padding + item.border).sum_axes(),
-                                );
+                                let ratio = item.aspect_ratio.and_then(|_| {
+                                    Ratio::of(
+                                        &tree.get_flexbox_child_style(item.node),
+                                        (item.padding + item.border).sum_axes(),
+                                    )
+                                });
                                 let transferred_main_size = ratio
                                     .zip(child_known_dimensions.cross(dir))
                                     .map(|(ratio, cross)| if constants.is_row { ratio.width(cross) } else { ratio.height(cross) });

@@ -108,19 +108,20 @@ impl<D: DataSource> Host<D> {
         }
     }
 
-    /// A press on an inline run: its `press` handler, or else the link it
-    /// or its paragraph names. Whether anything took it.
+    /// A press on an inline run: the nearest `press` handler or link from it
+    /// up through its paragraph takes it, so a link with no `press` of its
+    /// own is followed and no `press` above it hears; else the nearest
+    /// `press` handler above. Whether anything took it.
     pub fn press_run(&mut self, id: ViewId) -> bool {
         if !self.input_eligible(id) {
             return false;
         }
-        if self.handler(id, exact_plan::EventKind::Press).is_some() {
-            self.press_with(id, false);
-            return true;
-        }
         let kernel = self.kernel();
         let mut at = Some(id);
         while let Some(n) = at.and_then(|a| kernel.node(a)) {
+            if (self.runner.handlers_of(n.id)).contains(&exact_plan::EventKind::Press) {
+                break;
+            }
             if let Some(href) = n.props.str(PropId::Href).filter(|h| !h.is_empty()) {
                 let href = href.to_string();
                 self.follow(&href);
@@ -130,6 +131,10 @@ impl<D: DataSource> Host<D> {
                 break;
             }
             at = n.parent;
+        }
+        if self.handler(id, exact_plan::EventKind::Press).is_some() {
+            self.press_with(id, false);
+            return true;
         }
         false
     }

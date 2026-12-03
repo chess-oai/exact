@@ -68,6 +68,7 @@ use crate::{CacheTree, MaybeMath, MaybeResolve};
 /// EXACT PATCH 97: `min`, a box's resolved minimum, raised on each axis to the box's content
 /// minimum (`CoreStyle::content_min_size`) with its `padding_border` around it: the content box
 /// is at least that whatever the box's `box_sizing`.
+#[inline(always)]
 pub(crate) fn content_min(min: Size<Option<f32>>, style: &impl CoreStyle, padding_border: Size<f32>) -> Size<Option<f32>> {
     let content = style.content_min_size();
     let raise = |min: Option<f32>, content: Option<f32>, inset: f32| match content {

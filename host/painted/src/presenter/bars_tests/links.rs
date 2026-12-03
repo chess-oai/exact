@@ -1,5 +1,4 @@
-//! A header's link as a top app bar item (LLP 1141.004 D1): what it
-//! follows, what its press reaches first, and when it is no enabled item.
+//! Link activation and eligibility in the top app bar (LLP 1141.004 D1).
 use super::*;
 
 const LINKED: &str = r#"routes nav
@@ -31,31 +30,135 @@ fn a_link_item_follows_its_href() {
 }
 
 #[test]
-fn a_button_with_a_link_opens_its_dialog_in_the_page_and_the_bar() {
-    let source = LINKED.replace(
-        "link href=\"/history\"",
-        "button href=\"/history\" commandfor=\"details\" command=\"show-modal\" width=100 height=48",
-    ) + r#"          dialog id="details" role="alertdialog" aria-label="Details" testId="details"
+fn a_hidden_link_follows_from_its_visible_symbol_in_the_page_and_bar() {
+    const HREF: &str = "https://example.com/history";
+    let source = LINKED
+        .replace(
+            "link href=\"/history\"",
+            &format!("link href=\"{HREF}\" visibility=\"hidden\""),
+        )
+        .replace(
+            "image \"symbol:history\"",
+            "image \"symbol:history\" visibility=\"visible\" testId=\"symbol\" width=24 height=24",
+        );
+    let page = source.replace("header display=", "header appearance=\"none\" display=");
+    for in_bar in [false, true] {
+        let (mut p, _) = barred(if in_bar { &source } else { &page });
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        p.set_url_opener(move |url| {
+            seen.borrow_mut().push(url.to_owned());
+            Ok(())
+        });
+        if in_bar {
+            touch(&mut p, TOP, Some("history"));
+        } else {
+            p.frame();
+            let symbol = id(&p, "symbol");
+            let (x, y) = p.box_of(symbol).unwrap().center();
+            assert_eq!(p.hit(x, y), Some(symbol));
+            p.press_at(x, y, 0.);
+        }
+        assert_eq!(opened.borrow().as_slice(), &[HREF], "in bar: {in_bar}");
+    }
+}
+
+#[test]
+fn a_button_with_a_link_keeps_its_dialog_and_href_activation() {
+    const HREF: &str = "https://example.com/history";
+    let source = LINKED
+        .replace(
+            "component App\n",
+            "component App\n  state outsidePresses = 0\n  action outside\n    outsidePresses = outsidePresses + 1\n",
+        )
+        .replace("column navigationKey=", "column press=outside navigationKey=")
+        .replace(
+            "link href=\"/history\"",
+            &format!("button id=\"invoke\" href=\"{HREF}\" commandfor=\"details\" command=\"show-modal\" width=100 height=48 -exact-press-opacity=0.5"),
+        ) + r#"          box aria-label="Actions" aria-actions="invoke" testId="actions" height=24
+          dialog id="details" role="alertdialog" aria-label="Details" testId="details"
             text "Details about this item."
             button commandfor="details" command="close"
               text "OK"
 "#;
     let page = source.replace("header display=", "header appearance=\"none\" display=");
-    let (mut p, _) = barred(&page);
-    p.frame();
-    let button = id(&p, "history");
-    let (x, y, w, h) = p.rect_of(button).expect("the page's button");
-    assert_eq!(p.press_at(x + w / 2., y + h / 2., 0.), Some(button));
-    p.run_commands(|| Nothing);
-    assert_eq!(p.surface().unwrap().node, id(&p, "details"));
-
-    let (mut p, _) = barred(&source);
-    let dialog = id(&p, "details");
-    touch(&mut p, TOP, Some("history"));
-    assert_eq!(
-        (p.surface().map(|s| s.node), top(&mut p).title.as_str()),
-        (Some(dialog), "Inbox")
-    );
+    for (input, invokes, follows) in [
+        ("point", true, false),
+        ("finger", true, true),
+        ("mouse", true, false),
+        ("Enter", false, true),
+        ("access", true, false),
+        ("custom", true, true),
+        ("bar", true, false),
+    ] {
+        let (mut p, _) = barred(if input == "bar" { &source } else { &page });
+        let button = id(&p, "history");
+        let dialog = id(&p, "details");
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        p.set_url_opener(move |url| {
+            seen.borrow_mut().push(url.to_owned());
+            Ok(())
+        });
+        p.frame();
+        match input {
+            "point" | "finger" | "mouse" => {
+                let (x, y) = p.box_of(button).expect("the page's button").center();
+                if input == "point" {
+                    assert_eq!(p.press_at(x, y, 0.), Some(button));
+                } else {
+                    p.set_pointer_kind(if input == "finger" {
+                        PointerKind::Touch
+                    } else {
+                        PointerKind::Mouse
+                    });
+                    p.pointer_down(x, y, 0.).unwrap();
+                    p.pointer_up(x, y, 10.).unwrap();
+                }
+            }
+            "Enter" => {
+                p.set_focus(Some(button), 0.);
+                p.key_down("Enter", 10.);
+            }
+            "access" | "custom" => {
+                p.reader_access(1., false).unwrap();
+                let view = if input == "custom" {
+                    id(&p, "actions")
+                } else {
+                    button
+                };
+                let access = p
+                    .access_told()
+                    .iter()
+                    .find(|n| n.view == view)
+                    .unwrap_or_else(|| panic!("{input}: view {view} is not exposed"))
+                    .id;
+                assert!(if input == "custom" {
+                    p.access_custom_action(access, button, 0.)
+                } else {
+                    p.access_act(access, super::super::access::act::CLICK, 0., 0.)
+                });
+            }
+            "bar" => touch(&mut p, TOP, Some("history")),
+            _ => unreachable!(),
+        }
+        p.run_commands(|| Nothing);
+        let urls: &[_] = if follows { &[HREF] } else { &[] };
+        assert_eq!(opened.borrow().as_slice(), urls, "{input}: href");
+        assert_eq!(
+            p.host.runner().slot("outsidePresses"),
+            Some(&exact_plan::Value::Number(0.)),
+            "{input}: ancestor press count"
+        );
+        assert_eq!(
+            p.surface().map(|s| s.node),
+            invokes.then_some(dialog),
+            "{input}: dialog"
+        );
+        if input == "bar" {
+            assert_eq!(top(&mut p).title, "Inbox");
+        }
+    }
 }
 
 #[test]
@@ -98,10 +201,9 @@ component App
     assert_eq!(page.surface().unwrap().node, id(&page, "details"));
 }
 
-/// A press on the link goes where the page sends it, a listener above it,
-/// before the link is followed.
+/// A handlerless link takes the press and follows its destination.
 #[test]
-fn a_link_items_press_reaches_a_listener_above_it_before_it_follows() {
+fn a_link_item_takes_the_press_without_notifying_its_header() {
     let source = LINKED
         .replace(
             "component App\n",
@@ -115,7 +217,7 @@ fn a_link_items_press_reaches_a_listener_above_it_before_it_follows() {
     let (mut p, _) = barred(&source);
     touch(&mut p, TOP, Some("history"));
     assert_eq!(top(&mut p).title, "History");
-    assert_eq!(text(&p, "noted"), "1", "the header heard the press");
+    assert_eq!(text(&p, "noted"), "0", "the header's press count");
 }
 
 /// An inert link is no enabled item and follows nothing.

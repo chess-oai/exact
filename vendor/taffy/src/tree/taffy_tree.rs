@@ -309,45 +309,61 @@ impl<NodeContext> TraverseTree for TaffyTree<NodeContext> {}
 
 // CacheTree impl for TaffyTree
 impl<NodeContext> CacheTree for TaffyTree<NodeContext> {
+    #[inline]
     fn cache_get(&self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         if self.size_cache_policy == SizeCachePolicy::Off && input.run_mode == RunMode::ComputeSize {
             return None;
         }
         let node = &self.nodes[node_id.into()];
-        let exact_axis = node.style.aspect_ratio.is_some();
-        // EXACT PATCH 84: a column's intrinsic width alone may differ from the width a two-axis answer holds.
-        #[cfg(feature = "flexbox")]
-        let exact_axis = exact_axis
-            || input.axis == RequestedAxis::Horizontal
-                && node.style.display == Display::Flex
-                && node.style.flex_direction.is_column()
-                && node.style.flex_wrap == crate::style::FlexWrap::NoWrap
-                && matches!(input.available_space.width, AvailableSpace::MinContent | AvailableSpace::MaxContent);
-        let output = node.cache.get(input, self.layout_pass, exact_axis);
+        // EXACT PATCH 99: check whether the cache holds any slot for `run_mode` before dereferencing
+        // `node.style`, and skip `exact_axis` style inspection on `PerformLayout` (which never reads it).
+        let cache = node.cache.as_non_empty(input.run_mode)?;
+        let exact_axis = if input.run_mode == RunMode::ComputeSize {
+            let mut exact = node.style.aspect_ratio.is_some();
+            // EXACT PATCH 84: a column's intrinsic width alone may differ from the width a two-axis answer holds.
+            #[cfg(feature = "flexbox")]
+            {
+                exact = exact
+                    || input.axis == RequestedAxis::Horizontal
+                        && matches!(
+                            input.available_space.width,
+                            AvailableSpace::MinContent | AvailableSpace::MaxContent
+                        )
+                        && node.style.display == Display::Flex
+                        && node.style.flex_direction.is_column()
+                        && node.style.flex_wrap == crate::style::FlexWrap::NoWrap;
+            }
+            exact
+        } else {
+            false
+        };
+        let output = cache.get(input, self.layout_pass, exact_axis);
         if let Some(output) = output {
             if self.size_counts_enabled {
-                self.size_counts.borrow_mut().stored(node_id, input, &output, node.cache.size_answers());
+                self.size_counts.borrow_mut().stored(node_id, input, &output, cache.size_answers());
             }
         }
         output
     }
 
+    #[inline]
     fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
+        let node = &mut self.nodes[node_id.into()];
         // EXACT PATCH 80: a box without a baseline keeps its answer as its parent sees it
-        let layout_output = match self.nodes[node_id.into()].style.rare.no_baseline {
+        let layout_output = match node.style.rare.no_baseline {
             true => LayoutOutput { baselines: Baselines::NONE, ..layout_output },
             false => layout_output,
         };
-        if self.nodes[node_id.into()].replay_tracked {
+        if node.replay_tracked {
             if let Some(replay) = self.layout_inputs.get_mut(node_id.into()) {
                 replay.record(input, layout_output);
             }
         }
         if self.size_cache_policy != SizeCachePolicy::Off || input.run_mode != RunMode::ComputeSize {
-            self.nodes[node_id.into()].cache.store(input, layout_output, self.layout_pass, self.size_cache_policy);
+            node.cache.store(input, layout_output, self.layout_pass, self.size_cache_policy);
         }
         if self.size_counts_enabled {
-            self.size_counts.get_mut().stored(node_id, input, &layout_output, self.nodes[node_id.into()].cache.size_answers());
+            self.size_counts.get_mut().stored(node_id, input, &layout_output, node.cache.size_answers());
         }
     }
 

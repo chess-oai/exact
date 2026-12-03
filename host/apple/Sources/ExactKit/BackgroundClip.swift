@@ -27,7 +27,7 @@ extension NodeView {
         let uniform = number("border_width"), content = contentBox(), area = box ?? CGRect(origin: .zero, size: bounds.size)
         let inset = clip == "content-box"
             ? [content.minY - bounds.minY, bounds.maxX - content.maxX, bounds.maxY - content.maxY, content.minX - bounds.minX]
-            : ["top", "right", "bottom", "left"].map { number("border_width_" + $0, uniform) }
+            : ["top", "right", "bottom", "left"].map { devicePixels(number("border_width_" + $0, uniform)) }
         return innerOutline(inset, in: area)
     }
 

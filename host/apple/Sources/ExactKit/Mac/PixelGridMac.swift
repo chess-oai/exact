@@ -166,8 +166,30 @@ extension Presenter {
     /// `parent`'s children drawn again from its origin: those whose drawn
     /// frame changes, and theirs in turn.
     func regridChildren(of parent: NodeView) {
-        for child in parent.structuralChildren {
-            guard let old = child.grid, gridPlace(child, old.layout) != old else { continue }
+        let origin = fixedOverlay.gridOrigin(above: parent.container) ?? parent.grid?.origin ?? .zero
+        let scale = gridScale(under: origin)
+        for case let child as NodeView in parent.container.subviews {
+            guard let old = child.grid else { continue }
+            let direct = !hostPlaces(child) && flightHost.slot(of: child) == nil
+            let place = direct
+                ? PixelGrid.place(old.layout, in: origin, scale: scale)
+                : gridPlace(child, old.layout)
+            guard place != old else { continue }
+            // Drawn where it was in its parent (which moved by whole pixels) at the same scale,
+            // with no reach outset or arrange shift: keep the view's frame and only advance its
+            // grid origin for descendants.
+            let dx = place.origin.layoutX - old.origin.layoutX
+            let dy = place.origin.layoutY - old.origin.layoutY
+            let wholeShift = abs(dx * scale - CGFloat(place.origin.pixelX - old.origin.pixelX)) < 1e-6
+                && abs(dy * scale - CGFloat(place.origin.pixelY - old.origin.pixelY)) < 1e-6
+            if direct && wholeShift && place.drawn == old.drawn && place.origin.scale == old.origin.scale
+                && NSEdgeInsetsEqual(child.reach, NSEdgeInsetsZero) && child.arrangeShift == .zero {
+                child.grid = place
+                if child.scroll != nil { child.fitScroll() }
+                stickies.regridded(child.id)
+                regridChildren(of: child)
+                continue
+            }
             applyFrame(child, old.layout)
         }
     }
@@ -194,6 +216,7 @@ extension Presenter {
     func regridAll() {
         func depth(_ v: NSView) -> Int { var d = 0, s = v.superview; while let x = s { d += 1; s = x.superview }; return d }
         for (v, _) in views.values.map({ ($0, depth($0)) }).sorted(by: { $0.1 < $1.1 }) {
+            if v.layerBoxEligible && v.hasBoxPaint { v.layerPaintCache = nil; v.needsDisplay = true }
             if let layout = v.grid?.layout { applyFrame(v, layout) }
         }
         regridMoved()

@@ -876,13 +876,16 @@ impl Backend for Raster {
     }
 
     fn fill_border(&mut self, part: &BorderFill, ts: Transform) {
+        if self.is_empty_clip() {
+            return;
+        }
         let dev = self.device(ts);
+        if self.fill_square_border(part, dev) {
+            return;
+        }
         let Some(region) = tiny_path(&part.region) else {
             return;
         };
-        if self.fill_square_border(part, &region, dev) {
-            return;
-        }
         let parent = self.active_clip().cloned();
         // A clipped part: its quadrilaterals as a mask, under whatever clip
         // is already in force. Only rounded multicolour borders have one.

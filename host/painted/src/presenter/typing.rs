@@ -898,27 +898,14 @@ impl<D: DataSource> Presenter<D> {
                 .runner()
                 .handlers_of(id)
                 .contains(&EventKind::Press);
-        // Read before the press, whose handler may remove it. A link with its
-        // own `press` runs that handler instead of following `href`, matching
-        // the web and Apple hosts.
-        let href = (!pressable)
-            .then(|| node.props.link())
-            .flatten()
-            .filter(|_| name == "Enter")
-            .map(str::to_string);
         if (role == Some("button") || native || pressable && !link) && matches!(name, " " | "Enter")
             || link && name == "Enter"
         {
             self.note_press(id);
-            // A link with no `press` has only its default action, as a
-            // pointer's press on it has.
-            if pressable || href.is_none() {
+            if let Some(link) = (name == "Enter").then(|| self.link_on(id)).flatten() {
+                self.follow_press_link(id, link, now_ms);
+            } else {
                 self.activate_with(id, now_ms, false);
-            }
-            // Enter on an `a[href]` follows it after its press, as a click's
-            // default action follows its listeners (LLP 1038 §7).
-            if let Some(href) = href {
-                self.follow(id, &href, now_ms);
             }
             return;
         }

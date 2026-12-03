@@ -22,12 +22,14 @@ extension ControlHost {
     }
 
     func configureDate(_ picker: NSDatePicker, _ owner: NodeView) {
+        guard let field = picker as? DateField else { return }
         let kind = kinds[owner.id] ?? "date"
-        picker.minDate = owner.props["min"].flatMap { DateValue.parse(kind, $0) }
-        picker.maxDate = owner.props["max"].flatMap { DateValue.parse(kind, $0) }
+        let min = owner.props["min"], max = owner.props["max"]
+        if field.authoredBounds.min != min { picker.minDate = min.flatMap { DateValue.parse(kind, $0) } }
+        if field.authoredBounds.max != max { picker.maxDate = max.flatMap { DateValue.parse(kind, $0) } }
+        field.authoredBounds = (min, max)
         let bound = owner.props["value"] ?? ""
         let value = DateValue.parse(kind, bound)
-        guard let field = picker as? DateField else { return }
         field.owner = owner
         field.placeholder = DateValue.placeholder(owner.props)
         let written = writtenValues.remove(owner.id) != nil
@@ -117,6 +119,9 @@ final class DateField: NSDatePicker {
     var placeholder = "" { didSet { if placeholder != oldValue, empty { needsDisplay = true } } }
     /// The bound value last written into it (`configureDate`).
     var applied: String?
+    /// The author's `min` and `max` last written into it; a new picker has neither. Each is written again only
+    /// when it changes, so a bound a hatch set holds through a batch that leaves it alone.
+    var authoredBounds: (min: String?, max: String?) = (nil, nil)
     var empty = false { didSet { if empty != oldValue { refresh() } } }
     private var editing: Bool {
         guard let responder = window?.firstResponder as? NSView else { return false }

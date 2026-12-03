@@ -48,6 +48,20 @@ test('only the nearest button activates, including handlerless buttons and SVG d
   expect(result).toEqual({ ordinary: false, nested: [false, true], log: ['press', 'press'], restored: 'outer-pop' });
 }), 30000);
 
+// A link with no press of its own takes its click (docs/contract-grammar.md, `press`): the browser follows it and the
+// press above it hears none, where a handlerless button beside it presses that box.
+test('a link in a pressed box takes its click, and a handlerless button presses the box', () => fixture(async page => {
+  const result = await page.evaluate(() => {
+    const { rt, parent, span, log } = fixture;
+    rt.on(parent, 'press', () => log.push('press'), rt.onPress);
+    rt.h(parent, 'a', 0, { href: '#there' }, 'There').click();
+    const followed = [location.hash, ...log];
+    span.click();
+    return { followed, log };
+  });
+  expect(result).toEqual({ followed: ['#there'], log: ['press'] });
+}), 30000);
+
 test('a reentrant outer click activates after its ancestor press, with the last authored target', () => fixture(async page => {
   const result = await page.evaluate(async () => {
     const { rt, parent, outer, inner, pops, log } = fixture;

@@ -59,6 +59,14 @@ final class NestedActivationMacTests: XCTestCase {
         click(inner)
         XCTAssertEqual(presses, [2, 3]); XCTAssertFalse(p.menus.isOpen(outer))
     }
+    /// A link that also invokes takes its press as any link does: its popover opens and the box above it hears none.
+    func testALinkThatInvokesTakesItsPress() throws {
+        let p = try page(), link = try XCTUnwrap(p.views[2]), popover = try XCTUnwrap(p.views[5])
+        link.handlers = []; link.props["href"] = "/history"
+        var presses: [UInt32] = []; p.onPress = { presses.append($0) }
+        p.press(link.id)
+        XCTAssertTrue(p.menus.isOpen(popover)); XCTAssertEqual(presses, [])
+    }
     func testANativeButtonsActionKeepsOnlyItsOwnActivationAndTheAncestorPress() throws {
         let p = try page(nativeInner: true), inner = try XCTUnwrap(p.views[3])
         let control = try XCTUnwrap(p.controls.controls[3] as? NativeButtonMac)
