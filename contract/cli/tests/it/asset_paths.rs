@@ -418,3 +418,54 @@ fn svg_image_build_inputs_are_reported_to_cargo() {
         assert!(output.lines().any(|found| found == line), "{output}");
     }
 }
+
+#[test]
+fn native_build_watches_svg_paths_in_view_order() {
+    let dir = AppDir::new(&format!(
+        "use Frame from \"@acme/frame\"\n{}",
+        app(concat!(
+            "      Frame(stem=\"derived\")\n",
+            "        image \"deck/missing.svg\"\n",
+            "      if false\n",
+            "        image \"assets/dead.svg\"\n",
+            "      else\n",
+            "        image \"assets/otherwise.svg\"\n",
+        )),
+    ));
+    let package = dir.0.join("node_modules/@acme/frame");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@acme/frame","version":"1.0.0","exports":{".":"./index.contract"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("index.contract"),
+        "component Frame\n  slot\n  props\n    stem: string\n  derive picture = `assets/${stem}.svg`\n  view\n    column\n      image picture\n      children\n",
+    )
+    .unwrap();
+    let paths =
+        ["derived", "dead", "otherwise"].map(|name| dir.0.join(format!("assets/{name}.svg")));
+    for path in &paths {
+        std::fs::write(path, "<svg/>").unwrap();
+    }
+    let root = dir.0.join("app.contract");
+    let main = std::thread::current().id();
+    let (graph, ran_on) = contract::watch_native_build(&root, true, || std::thread::current().id());
+    assert_eq!(ran_on, main);
+    assert!(graph.errors.is_empty(), "{graph:?}");
+    let images: Vec<_> = graph
+        .sources
+        .iter()
+        .map(|s| &s.path)
+        .filter(|p| p.extension().is_some_and(|e| e == "svg"))
+        .collect();
+    assert_eq!(images, paths.each_ref());
+    assert!(graph.consulted.contains(&dir.0.join("deck/missing.svg")));
+
+    contract::with_contract_texts(vec![(root.clone(), app("      text \"hello\"\n"))], || {
+        let (graph, ()) = contract::watch_native_build(&root, true, || ());
+        assert!(graph.errors.is_empty(), "{graph:?}");
+        assert_eq!(graph.sources.len(), 1);
+    });
+}

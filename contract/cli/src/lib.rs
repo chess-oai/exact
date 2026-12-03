@@ -99,7 +99,7 @@ pub use manifest::{Control, ControlAction};
 pub use map::{compile_for_comparison, plan_digest, ComparisonInput, SourceMap};
 pub use module_rust::{build_module_rust, module_rust, module_rust_path};
 pub use preload::preload_expression;
-pub use rerun::{rerun_if_changed, watch_sources};
+pub use rerun::{rerun_if_changed, watch_native_build, watch_sources};
 pub use resolve::Origin;
 pub use rust::{build_rust, compile_path_for_rust, rust, write_output};
 pub use sources::{

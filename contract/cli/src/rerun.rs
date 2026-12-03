@@ -8,6 +8,32 @@ pub fn rerun_if_changed(path: &Path) {
     watch_sources(path);
 }
 
+/// Run a native Cargo bake's compilation while scanning its sources when requested.
+#[doc(hidden)]
+pub fn watch_native_build<T>(
+    path: &Path,
+    parallel: bool,
+    compile: impl FnOnce() -> T,
+) -> (SourceGraph, T) {
+    let watch = || watch_sources(path);
+    if !parallel || crate::sources::has_source_text_overrides() {
+        return (watch(), compile());
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, watch);
+        let Ok(worker) = worker else {
+            return (watch(), compile());
+        };
+        let compiled = compile();
+        let graph = worker
+            .join()
+            .unwrap_or_else(|error| std::panic::resume_unwind(error));
+        (graph, compiled)
+    })
+}
+
 /// For a build script: `cargo:rerun-if-changed` for every source compiling
 /// `path` reads, and each package's `package.json` (LLP 1091 D10), so an
 /// edit to a used file or a library rebuilds the plan, not only an edit to

@@ -397,6 +397,11 @@ std::thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether this thread is compiling in-memory Contract or design text.
+pub(crate) fn has_source_text_overrides() -> bool {
+    DESIGN_TEXT.with_borrow(Option::is_some) || CONTRACT_TEXT.with_borrow(|texts| !texts.is_empty())
+}
+
 /// Run `f` with each `(path, text)` read as that Contract source, written
 /// to no file: a write the server checks before it commits.
 pub fn with_contract_texts<R>(texts: Vec<(PathBuf, String)>, f: impl FnOnce() -> R) -> R {
