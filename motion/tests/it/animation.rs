@@ -669,6 +669,17 @@ fn a_scroll_timeline_holds_its_consumer_at_its_scrollers_offset() {
         Some(1.0),
         "past the range, the fill holds its end"
     );
+    e.set_scroll_offset(SCROLLER, 375.0, 80.0);
+    assert_eq!(opacity(&mut e), None, "the filled endpoint draws only once");
+    assert_eq!(e.animation_plays(NODE)[0].hold, Some(1.375));
+    e.set_scroll_offset(SCROLLER, 250.0, 80.0);
+    assert_eq!(
+        opacity(&mut e),
+        Some(0.75),
+        "scrolling back resumes the fade"
+    );
+    e.set_scroll_offset(SCROLLER, 350.0, 80.0);
+    assert_eq!(opacity(&mut e), Some(1.0));
     e.advance(3.0).unwrap();
     assert_eq!(opacity(&mut e), None, "the clock does not move it");
     e.set_scroll_offset(SCROLLER, 150.0, f64::NAN);

@@ -20,7 +20,12 @@ extension ExactSession {
         guard reads else { return }
         presenter.afterBatch { [weak self] in
             guard let self, state != .destroyed else { return }
-            apply(runtime.timelineScrolled(id, left: left, top: top))
+            let batch = runtime.timelineScrolled(id, left: left, top: top)
+            #if os(macOS)
+            applyAppKitEvent(batch)
+            #else
+            apply(batch)
+            #endif
         }
     }
 }

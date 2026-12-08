@@ -458,7 +458,13 @@ impl Engine {
             play.clocked = false;
             // The source owns its time: nothing waits for a frame.
             play.pending = None;
-            moved |= play.hold.replace(local).map(f64::to_bits) != Some(local.to_bits());
+            // Keep the true hold time. Past the end, the sample stays fixed
+            // once subtracting the delay reaches the full active duration.
+            let past_end =
+                |t: f64| t > end && t - play.animation.delay >= play.animation.active_duration();
+            moved |= play.hold.replace(local).is_none_or(|previous| {
+                previous.to_bits() != local.to_bits() && !(past_end(previous) && past_end(local))
+            });
         }
         self.schedule_animations(node);
         if !moved {
