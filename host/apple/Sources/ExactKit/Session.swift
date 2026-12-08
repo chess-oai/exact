@@ -837,8 +837,8 @@ public final class ExactSession {
         presenter.onMessage = { [unowned self] id, value in admit(id) { apply(runtime.message(id, value, now: now())) } }
         presenter.onClipboard = { [unowned self] id, kind, text in admit(id) {
             if kind == 50 { apply(runtime.clipboard(id, kind, text, now: now())) }
-            else { applyInput(runtime.clipboard(id, kind, text, now: now())) }
-        } } // 50: a popover's `toggle`, which an app's command fires too
+            else { applyInput(runtime.clipboard(id, kind, text, now: now()), unlessEmpty: kind == 37) }
+        } } // 37 is `wheel`. 50 is a popover's `toggle`, which an app's command fires too.
         presenter.onDrop = { [unowned self] id, line in deliverDrop(id, line) }
         presenter.onSelectionChange = { [unowned self] id, text, start, end, rects in admit(id) {
             apply(runtime.selectionChange(id, text, start: start, end: end, rects: rects, now: now()))

@@ -213,8 +213,8 @@ extension ExactSession {
     /// can cause as well as a person: focus, a selection, a scroll, a
     /// dialog's close and a popover's `toggle`. Beside a staged batch the
     /// input on `id` is admitted as `admit` says (LLP 1072 T13).
-    /// A text event can skip presentation when AppKit already reflects the edit
-    /// and the app produced no view changes or commands.
+    /// A native edit or wheel event can skip presentation if the app leaves
+    /// the view and its schedule unchanged.
     // Input without a touch hit test still installs ownership before its runner call.
     package func applyInput(_ input: @autoclosure () -> Batch, at id: UInt32? = nil, unlessEmpty: Bool = false) {
         applyInput(at: id, unlessEmpty: unlessEmpty) { input() }

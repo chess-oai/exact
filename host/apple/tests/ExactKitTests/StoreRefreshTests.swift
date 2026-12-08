@@ -567,6 +567,59 @@ final class StoreRefreshTests: XCTestCase {
         XCTAssertTrue(receipt.ops.isEmpty)
     }
 
+    func testWheelRelaysStoreWritesAndRespectsCancellation() throws {
+        _ = NSApplication.shared
+        let fixture = try isolatedStore()
+        defer { fixture.restore() }
+        let plan = try TableFixture.plan("""
+        component Wheel
+          state active = false persist
+          state visible = false
+          action recordActivity
+            active = true
+          action reveal
+            visible = true
+          action block
+            preventDefault()
+          view
+            column
+              view testId="activity" wheel=recordActivity height=40
+              view testId="reveal" wheel=reveal height=40
+              scroll testId="blocked" wheel=block height=40
+                view height=120 flex-shrink=0
+              if visible
+                text (active ? "Active" : "Idle") testId="status"
+        """)
+        let writer = fixture.app.makeSession(label: "wheel-writer")
+        let reader = fixture.app.makeSession(label: "wheel-reader")
+        defer { writer.destroy(); reader.destroy() }
+        for session in [writer, reader] {
+            XCTAssertNil(session.boot(plan: plan, size: CGSize(width: 300, height: 300)).error)
+            session.apply(session.runtime.dataReady())
+            settleViewlessSession(session)
+        }
+        func node(_ session: ExactSession, _ id: String) -> NodeView? {
+            session.presenter.views.values.first { $0.props["testId"] == id }
+        }
+        func wheel(_ session: ExactSession, _ id: String) throws -> Bool {
+            let raw = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                           wheelCount: 1, wheel1: -12, wheel2: 0, wheel3: 0))
+            let event = try XCTUnwrap(NSEvent(cgEvent: raw))
+            return try XCTUnwrap(node(session, id)).wheel(event)
+        }
+
+        XCTAssertTrue(try wheel(writer, "blocked"))
+        XCTAssertFalse(try wheel(reader, "reveal"))
+        XCTAssertEqual(node(reader, "status")?.props["text"], "Idle")
+
+        let applied = writer.appliedBatches
+        XCTAssertFalse(try wheel(writer, "activity"))
+        XCTAssertEqual(writer.appliedBatches, applied, "only the reader shows activity")
+        waitFor("the wheel updates the other window") {
+            node(reader, "status")?.props["text"] == "Active"
+        }
+    }
+
     func testAnEmptyReplyRefreshesTheOtherWindow() throws {
         _ = NSApplication.shared
         let fixture = try isolatedStore()
