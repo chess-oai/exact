@@ -933,8 +933,7 @@ public final class ExactSession {
         if batch.error == nil { tellTime(); refuseUnheardLaunch(); ExactLaunch.shared.treeApplied(self, path: "baked") }
         // A fresh runner must receive the view's current viewport and insets.
         if batch.error == nil { keyboardGeometryRebooted(); view?.rebooted() }
-        // Pictures decoded while the boot applied paint in its first frame.
-        if batch.error == nil { rasters?.bootPass() }
+        takeBootPictures(applied: batch.error == nil)
         applyMs = (CACurrentMediaTime() - tApply) * 1000
         bootMs = ExactEnv.wall()
         ExactEnv.stamp("first frame applied")
@@ -945,6 +944,12 @@ public final class ExactSession {
         if batch.error == nil { finishReplacementActivation(restart: restart, replacesTree: false) }
         if wasBootInFlight { app.sessionBootSettled() }
         return batch
+    }
+    /// Runs after each boot, applied or failed, and after a session's first selected generation. The first call ends the
+    /// window's first show (LLP 1011 §4); for an applied tree, the boot pass then takes what is ready into its first frame.
+    func takeBootPictures(applied: Bool) {
+        rasters?.endFirstShow(applied: applied)
+        if applied { rasters?.bootPass() }
     }
 
     private(set) var modulePending = false, requestsPending = false
@@ -1039,6 +1044,7 @@ public final class ExactSession {
         refuseUnheardLaunch()
         ExactLaunch.shared.treeApplied(self, path: label)
         keyboardGeometryRebooted(); view?.rebooted()
+        if !restart { takeBootPictures(applied: true) } // treat a session's first tree as its boot: a launch from a delivered update applies a selected generation here, not in finishBoot
         autofocusHeld = false
         if restart { presenter.restarted(foundFocus: found); if !batch.replacesTree, let kept { presenter.restoreFocus(kept, tree: runtime.ask(exact_tree, "{}")) } }
         let wasBootInFlight = bootInFlight

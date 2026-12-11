@@ -1,0 +1,5 @@
+// RasterRevealIOSTests (LLP 1011 §4, "A window's first show"): one picture on screen at the first boot.
+// The test writes the picture under the app's asset root and holds its decode.
+component App
+  view
+    image "assets/first-show.png" testId="picture" width=48 height=48

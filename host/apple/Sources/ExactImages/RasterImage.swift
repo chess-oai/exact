@@ -705,6 +705,8 @@ final class RasterImage: ImageBitmap, @unchecked Sendable {
             return documents.draw(els, rect: CGRect(origin: .zero, size: css), width: plan.width, height: plan.height, scale: plan.scale,
                                   transform: transform, fonts: flags & 1 != 0 ? .some(spec["fonts"]) : .none)
         }
+        // Render a scene with text on main. The first show's wait for decodes can hold main, so that wait counts no SVG's
+        // decode (`RasterBackend.decode`, LLP 1011 §4).
         let context = flags & 1 != 0 && !Thread.isMainThread ? DispatchQueue.main.sync(execute: render) : render()
         guard let context else { throw RasterFailure.svg("the picture did not render at \(plan.width)×\(plan.height)") }
         guard let drawn = context.makeImage(), let image = normalized(drawn, plan: plan) else { throw RasterFailure.svg("the picture's storage was not made") }

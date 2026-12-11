@@ -222,10 +222,13 @@ final class RasterPriorityTests: XCTestCase {
         scroller.contentView.scroll(to: NSPoint(x: 0, y: 500))
         scroller.reflectScrolledClipView(scroller.contentView)
 
-        var recorded: [(demand: ExactRasterDemand, request: UInt64)] = []
+        // Record also whether the backend's order says on screen when the core sees the demand: the first show counts by it
+        var recorded: [(demand: ExactRasterDemand, request: UInt64, backendOnScreen: Bool)] = []
         loader.testRequest = { [unowned loader] demand in
+            let source = loader.interests[UInt32(demand.view)]?.source
+            let backendOnScreen = loader.testBackend.lock.withLock { source?.order.onScreen == true }
             let req = exact_raster_request(loader.id, demand)
-            recorded.append((demand, req))
+            recorded.append((demand, req, backendOnScreen))
             return (req, nil)
         }
         XCTAssertTrue(loader.load(behindNode, source: "q-behind.png", resolver: resolver))
@@ -252,6 +255,7 @@ final class RasterPriorityTests: XCTestCase {
         XCTAssertEqual(promoted.request, dAhead.request, "in-place update preserves request id")
         XCTAssertEqual(promoted.demand.priority, 0)
         XCTAssertLessThanOrEqual(promoted.demand.rank, RasterOrder.onScreenMax)
+        XCTAssertTrue(promoted.backendOnScreen, "the backend's order says on screen when the core sees the new priority")
 
         // Release delivery cells so all queued images finish decoding cleanly.
         for req in dummyRequests { exact_raster_cancel(loader.id, req) }

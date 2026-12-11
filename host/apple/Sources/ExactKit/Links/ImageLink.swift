@@ -55,6 +55,10 @@ package protocol ImageLoader: AnyObject {
     func invalidate(_ source: String)
     /// The plan restarted.
     func reset()
+    /// A boot's tree is in (`applied`), or the boot failed. The first call ends the
+    /// window's first show and, for a tree, waits for the decodes the first show
+    /// counted (LLP 1011 §4).
+    func endFirstShow(applied: Bool)
     /// The first batch was applied.
     func bootPass()
     var hasRefusedPictures: Bool { get }
@@ -100,6 +104,7 @@ package protocol ImageLoader: AnyObject {
 package extension ImageLoader {
     func destinationsChanged() { destinationsChanged(under: nil) }
     func rasterCleared(_ view: UInt32) {}
+    func endFirstShow(applied: Bool) {}
     func affected(under root: NodeView) {}
     func viewMovedToWindow(_ view: NodeView) {}
     func finishBatchReveal() {}

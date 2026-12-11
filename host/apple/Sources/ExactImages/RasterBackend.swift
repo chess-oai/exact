@@ -307,6 +307,13 @@ final class RasterBackend: @unchecked Sendable {
     var stopped = false
     var paused = false
     var wakePending = false
+    /// Set when the session's first tree is in or its first boot failed (LLP 1011 §4,
+    /// "A window's first show"); under `lock`. Until then a decode a worker starts for
+    /// a picture on screen, other than an SVG's, runs at the main thread's QoS inside
+    /// `firstShowDecodes`. A decode counts by its source's best order, so a size that
+    /// an off-screen view asks of a source also on screen counts too.
+    private var firstShowEnded = false
+    private let firstShowDecodes = DispatchGroup()
     var metadataReads = 0
     var decoded = 0
     var refusals = 0
@@ -318,6 +325,8 @@ final class RasterBackend: @unchecked Sendable {
     var testBeforeInspect: ((String) -> Void)?
     var testBeforeSubmit: ((String) -> Void)?
     var testBeforeDecode: (() -> Void)?
+    /// An applied boot is about to end the first show and wait for its decodes.
+    var testFirstShowWaits: (() -> Void)?
     var testAfterInspect: ((String) -> Void)?
     func setHasTestRequest(_ value: Bool) { lock.lock(); hasTestRequest = value; lock.unlock() }
     #endif
@@ -770,6 +779,17 @@ final class RasterBackend: @unchecked Sendable {
         if live { exact_raster_session_control(id, 5) }
         if cancelled { wake() }
     }
+    /// A boot's tree is in, or the boot failed. The first call ends the window's first
+    /// show (LLP 1011 §4): a decode that starts later runs at its worker's own QoS. If
+    /// that tree applied, it waits, at most 100 ms, until each decode the first show
+    /// counted has landed or failed, so the boot pass that follows takes its picture.
+    func endFirstShow(applied: Bool) {
+        #if DEBUG
+        if applied, lock.withLock({ !firstShowEnded }) { testFirstShowWaits?() }
+        #endif
+        lock.lock(); let first = !firstShowEnded; firstShowEnded = true; lock.unlock()
+        if first, applied { _ = firstShowDecodes.wait(timeout: .now() + .milliseconds(100)) }
+    }
     func decode(_ work: ExactRasterWork) {
         // Pixels are made on a worker only: no pass on main, a mount pass included, decodes.
         assert(!Thread.isMainThread, "a raster decode on the main thread")
@@ -779,7 +799,23 @@ final class RasterBackend: @unchecked Sendable {
         let metadata = source?.metadata
         let input = source?.input
         let stopped = self.stopped
+        // Count no SVG's decode: one with text renders on main (`RasterImage.decodeSVG`), which the first show's wait holds
+        let awaited = !firstShowEnded && source?.order.onScreen == true && metadata?.svg != true
+        if awaited { firstShowDecodes.enter() }
         lock.unlock()
+        // Run a counted decode at the waiting main thread's QoS, leave the group at that QoS, then drop back
+        let qos = qos_class_self()
+        if awaited {
+            let raised = pthread_set_qos_class_self_np(qos_class_main(), 0)
+            assert(raised == 0, "a first-show decode was not raised to the main thread's QoS")
+        }
+        defer {
+            if awaited {
+                firstShowDecodes.leave()
+                let restored = pthread_set_qos_class_self_np(qos, 0)
+                assert(restored == 0, "a first-show decode did not drop back to its worker's QoS")
+            }
+        }
         guard !stopped, exact_raster_is_cancelled(work.permit) == 0,
               let source, let metadata, let input, let resolver = source.resolver else {
             exact_raster_fail(work.permit); return

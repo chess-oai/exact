@@ -136,6 +136,8 @@ extension RasterLoader {
                 demand.header_bytes = UInt64(metadata.headerBytes)
                 demand.stride = UInt64(plan.stride); demand.scratch_bytes = UInt64(plan.scratchBytes)
                 demand.variant = plan.variant
+                // Give the backend the view's order before a worker can take the demand, as `reconcile` does: the first show counts by it (LLP 1011 §4)
+                syncSourceOrder(item.source)
                 let submitted = submitDemand(demand)
                 if submitted.request != 0 {
                     item.request = submitted.request; item.demand = demand

@@ -443,12 +443,14 @@ final class RasterLoader: ImageLoader {
     }
     /// At the end of a boot's apply: the pictures already decoded go on their
     /// layers in the boot's own transaction, its first frame, instead of on the
-    /// wake that would bring them a turn later. It takes only what the core
-    /// holds ready, so the first frame never waits for a decode; it asks for
-    /// nothing, and what it lands is reported on the next turn (LLP 1011).
+    /// wake that would bring them a turn later. It takes only what the core holds
+    /// ready: a window's first tree has already waited for the decodes under way for
+    /// it (`endFirstShow`, LLP 1011 §4). It asks for nothing, and what it lands is
+    /// reported on the next turn (LLP 1011).
     func bootPass() {
         reconcile(.boot)
     }
+    func endFirstShow(applied: Bool) { backend.endFirstShow(applied: applied) }
     /// The views a batch under way asked to load: its mount pass's.
     private var mounting = Set<UInt32>()
     func cancel(_ view: UInt32) {
@@ -640,12 +642,13 @@ final class RasterLoader: ImageLoader {
             let order = viewOrder(view)
             interest.order = order
             interests[view.id] = interest
+            // Give the backend the order before a re-ranked demand reaches the core: the first show counts by it (LLP 1011 §4)
+            syncSourceOrder(interest.source)
             if interest.request == 0 {
                 interest.want?.update(Self.snapshot(view, generation: interest.generation, order: order))
             } else {
                 reprioritizeQueued(view.id, &interest, order: order)
             }
-            syncSourceOrder(interest.source)
         }
         // Laid out to fill the screen while it loads (a viewer's picture): its download goes first.
         if !interest.delivered, Self.fillsScreen(view) { backend.urge(interest.source) }
@@ -1199,7 +1202,7 @@ final class RasterLoader: ImageLoader {
         }
     }
     /// Recompute the best viewport order for `source` across remaining active views.
-    private func syncSourceOrder(_ source: RasterSource) {
+    func syncSourceOrder(_ source: RasterSource) {
         var best: RasterOrder?
         var ancestorCache: [ObjectIdentifier: RasterScrollTracker.AncestorOrder] = [:]
         let now = CFAbsoluteTimeGetCurrent()
@@ -1213,6 +1216,7 @@ final class RasterLoader: ImageLoader {
     /// Re-rank pending sources, active downloads, and queued decodes after a scroll.
     private func reprioritizePending() {
         var bySource: [UInt64: (RasterSource, RasterOrder)] = [:]
+        var ranked: [(UInt32, RasterOrder)] = []
         var ancestorCache: [ObjectIdentifier: RasterScrollTracker.AncestorOrder] = [:]
         let now = CFAbsoluteTimeGetCurrent()
         for viewID in Array(interests.keys) {
@@ -1225,18 +1229,15 @@ final class RasterLoader: ImageLoader {
                 item.order = order
                 interests[viewID] = item
             }
-            if let existing = bySource[item.source.id] {
-                if order < existing.1 { bySource[item.source.id] = (item.source, order) }
-            } else {
-                bySource[item.source.id] = (item.source, order)
-            }
-            if let want = item.want {
-                want.updateOrder(order)
-            } else {
-                reprioritizeQueued(viewID, &item, order: order)
-            }
+            if bySource[item.source.id].map({ order < $0.1 }) ?? true { bySource[item.source.id] = (item.source, order) }
+            ranked.append((viewID, order))
         }
+        // Give the backend each source's order before a re-ranked demand reaches the core: the first show counts by it (LLP 1011 §4)
         if !bySource.isEmpty { backend.updateOrders(Array(bySource.values)) }
+        for (viewID, order) in ranked {
+            guard var item = interests[viewID] else { continue }
+            if let want = item.want { want.updateOrder(order) } else { reprioritizeQueued(viewID, &item, order: order) }
+        }
     }
     private func scrollMoved(_ scroller: RasterScrollTracker.Scroller?) {
         if let scroller, scroller.window != nil {
