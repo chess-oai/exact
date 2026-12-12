@@ -1,5 +1,22 @@
 use super::*;
 
+fn lower_with_token(source: &str, entry: &str) -> Result<exact_plan::Plan, LowerError> {
+    let mut file = contract_syntax::parse(source).unwrap();
+    file.design = Some(DesignSource {
+        path: "app.forma".into(),
+        home: "app.forma".into(),
+        text: format!("forma t\n\ntheme\n  {entry}\n"),
+        source_id: 1,
+        bindable: false,
+        package: None,
+        root: None,
+    });
+    let checked = contract_types::check(&file, tags::style).unwrap();
+    let analysis = contract_analyze::check(&checked).unwrap();
+    TOKEN_BUILDS.set(0);
+    crate::lower(&checked, &analysis, None)
+}
+
 #[test]
 fn carried_rows_share_only_the_current_lowerings_tokens() {
     let gap = r#""var(--gap)""#;
@@ -13,20 +30,7 @@ fn carried_rows_share_only_the_current_lowerings_tokens() {
         ("space.row", "gap", row, gap, 1, true),
     ] {
         let source = format!("component App\n  view\n    column --{property}=\"8px\"\n      text \"a\" width={first}\n      text \"b\" width={second}\n");
-        let mut file = contract_syntax::parse(&source).unwrap();
-        file.design = Some(DesignSource {
-            path: "app.forma".into(),
-            home: "app.forma".into(),
-            text: format!("forma t\n\ntheme\n  {token} = 10px\n"),
-            source_id: 1,
-            bindable: false,
-            package: None,
-            root: None,
-        });
-        let checked = contract_types::check(&file, tags::style).unwrap();
-        let analysis = contract_analyze::check(&checked).unwrap();
-        TOKEN_BUILDS.set(0);
-        let result = crate::lower(&checked, &analysis, None);
+        let result = lower_with_token(&source, &format!("{token} = 10px"));
         assert_eq!(
             result.err().map(|e| e.id),
             (!valid).then_some("forma-unknown-token")
@@ -37,24 +41,26 @@ fn carried_rows_share_only_the_current_lowerings_tokens() {
 
 #[test]
 fn a_composite_argument_reads_the_design_once() {
-    let mut file = contract_syntax::parse(
+    lower_with_token(
         "component App\n  view\n    Card(edge=\"1px solid var(--ink)\")\n\ncomponent Card\n  props\n    edge: string\n  view\n    text \"card\" border=edge\n",
+        "ink = #123456",
     )
     .unwrap();
-    file.design = Some(DesignSource {
-        path: "app.forma".into(),
-        home: "app.forma".into(),
-        text: "forma t\n\ntheme\n  ink = #123456\n".into(),
-        source_id: 1,
-        bindable: false,
-        package: None,
-        root: None,
-    });
-    let checked = contract_types::check(&file, tags::style).unwrap();
-    let analysis = contract_analyze::check(&checked).unwrap();
-    TOKEN_BUILDS.set(0);
-    crate::lower(&checked, &analysis, None).unwrap();
     assert_eq!(TOKEN_BUILDS.get(), 1);
+}
+
+#[test]
+fn a_child_derive_keeps_var_when_text_also_reads_it() {
+    for (label, keep) in [("\"card\"", false), ("shadow", true)] {
+        let file = contract_syntax::parse(&format!(
+            "theme\n  ink = \"#123456\"\ncomponent App\n  view\n    Card()\ncomponent Card\n  derive shadow = \"0 1px 3px var(--ink)\"\n  view\n    text {label} box-shadow=shadow\n"
+        )).unwrap();
+        let checked = contract_types::check(&file, tags::style).unwrap();
+        let (carried, _, _) = carry(&checked, &mut FileTokens::new(&file));
+        let thunks = carried.unwrap().expanded.thunks;
+        let shadow = thunks.iter().find(|t| t.cached).unwrap();
+        assert_eq!(mentions(&shadow.expr, &|_| true), keep);
+    }
 }
 
 #[test]

@@ -672,6 +672,34 @@ pub(super) fn view_scoped_nodes(tree_nodes: &[Node]) -> Vec<(ViewStep<'_>, Vec<S
     out
 }
 
+/// Component instances can share a span but substitute different values.
+fn non_style_reads<'a>(steps: Vec<(ViewStep<'a>, Vec<String>)>) -> BTreeMap<Span, Vec<&'a Expr>> {
+    let mut reads = BTreeMap::<_, Vec<_>>::new();
+    let mut record = |expr: &'a Expr| {
+        for part in expr.walk() {
+            reads.entry(part.span()).or_default().push(part);
+        }
+    };
+    for (step, _) in steps {
+        match step {
+            ViewStep::Element { positional, attrs } => {
+                positional.iter().for_each(&mut record);
+                for a in attrs.iter().filter(|a| !tags::style(&a.name)) {
+                    record(&a.value);
+                }
+            }
+            ViewStep::Expr(e) => record(e),
+            ViewStep::Each { list, key, .. } => {
+                record(list);
+                record(key);
+            }
+            ViewStep::Use(args) => args.iter().for_each(|a| record(&a.value)),
+            ViewStep::Empty => {}
+        }
+    }
+    reads
+}
+
 /// Rewrite carried `expanded.thunks` entries that were only matched by rewritten
 /// style rows so `sharing.rs` continues to hoist shared child derives identically
 /// to bare token names.
@@ -683,47 +711,8 @@ pub(super) fn sync_carried_thunks(
     if rewritten.is_empty() || expanded.thunks.is_empty() {
         return;
     }
-    let has_non_style_use = |target: &Expr| -> bool {
-        let mut found = false;
-        for (step, _) in view_scoped_nodes(&expanded.root.view) {
-            match step {
-                ViewStep::Element { positional, attrs } => {
-                    if positional.iter().any(|e| e.walk().any(|s| s == target)) {
-                        found = true;
-                        break;
-                    }
-                    if attrs
-                        .iter()
-                        .filter(|a| !tags::style(&a.name))
-                        .any(|a| a.value.walk().any(|s| s == target))
-                    {
-                        found = true;
-                        break;
-                    }
-                }
-                ViewStep::Expr(e) => {
-                    if e.walk().any(|s| s == target) {
-                        found = true;
-                        break;
-                    }
-                }
-                ViewStep::Each { list, key, .. } => {
-                    if list.walk().any(|s| s == target) || key.walk().any(|s| s == target) {
-                        found = true;
-                        break;
-                    }
-                }
-                ViewStep::Use(args) => {
-                    if args.iter().any(|a| a.value.walk().any(|s| s == target)) {
-                        found = true;
-                        break;
-                    }
-                }
-                ViewStep::Empty => {}
-            }
-        }
-        found
-    };
+    let reads =
+        std::cell::LazyCell::new(|| non_style_reads(view_scoped_nodes(&expanded.root.view)));
     for thunk in &mut expanded.thunks {
         if !thunk.cached || !mentions(&thunk.expr, &|_| true) {
             continue;
@@ -734,7 +723,10 @@ pub(super) fn sync_carried_thunks(
         else {
             continue;
         };
-        if has_non_style_use(&thunk.expr) {
+        if reads
+            .get(&thunk.expr.span())
+            .is_some_and(|at| at.contains(&&thunk.expr))
+        {
             continue;
         }
         let mut candidate = thunk.expr.clone();
