@@ -728,15 +728,17 @@ async function rejects(action, matches) {
   const linkRaceDone = join(fixture, 'link-race-done');
   mkdirSync(linkRaceBin);
   const linkRaceGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
-  writeFileSync(join(linkRaceBin, 'git'), `#!/bin/sh\n"${linkRaceGit}" "$@"\ncode=$?\ncase " $* " in\n  *" write-tree "*)\n    if [ ! -e "$EXACT_LINK_RACE_DONE" ]; then\n      ln -shf target-two.txt "$EXACT_LINK_RACE_ALIAS"\n      : > "$EXACT_LINK_RACE_DONE"\n    fi\n    ;;\nesac\nexit "$code"\n`);
+  writeFileSync(join(linkRaceBin, 'git'), `#!/bin/sh\n"${linkRaceGit}" "$@"\ncode=$?\ncase " $* " in\n  *" write-tree "*)\n    if [ ! -e "$EXACT_LINK_RACE_DONE" ]; then\n      ln -snf target-two.txt "$EXACT_LINK_RACE_ALIAS"\n      : > "$EXACT_LINK_RACE_DONE"\n    fi\n    ;;\nesac\nexit "$code"\n`);
   chmodSync(join(linkRaceBin, 'git'), 0o755);
   const linkRacePath = process.env.PATH;
   process.env.PATH = `${linkRaceBin}:${linkRacePath}`;
   process.env.EXACT_LINK_RACE_DONE = linkRaceDone;
   process.env.EXACT_LINK_RACE_ALIAS = join(filtered, 'alias.txt');
-  let filteredSnapshot;
-  try { filteredSnapshot = snapshotOf(filteredApp, {}, filtered); }
-  finally {
+  let filteredSnapshot, liveAlias;
+  try {
+    filteredSnapshot = snapshotOf(filteredApp, {}, filtered);
+    liveAlias = readlinkSync(process.env.EXACT_LINK_RACE_ALIAS);
+  } finally {
     process.env.PATH = linkRacePath;
     delete process.env.EXACT_LINK_RACE_DONE;
     delete process.env.EXACT_LINK_RACE_ALIAS;
@@ -745,6 +747,7 @@ async function rejects(action, matches) {
   }
   const filteredMaterialized = materializeSnapshot(filteredSnapshot, deployRun(filteredApp.target, 'filtered'), filteredApp);
   const checkoutFilterPreserved = filteredSnapshot.id === filteredSnapshot.commit
+    && liveAlias === 'target-two.txt'
     && readFileSync(join(filteredMaterialized.app.dir, 'source.txt'), 'utf8') === 'WORKING SOURCE BYTES\n'
     && !isAbsolute(readlinkSync(join(filteredMaterialized.app.dir, 'inside.txt')))
     && readFileSync(join(filteredMaterialized.app.dir, 'inside.txt'), 'utf8') === 'ONE\n';
@@ -902,7 +905,7 @@ async function rejects(action, matches) {
     && ignoredDependencyRefused && capturedDependency
     && rendered.includes(`snapshot ${externalSnapshot.id.slice(0, 12)}`)
     && dependencyRefused,
-  JSON.stringify({ initialized, internalSnapshot, cleanRaceBytes, projectTmpRejected, checkoutFilterPreserved, atomicRaceCaptured,
+  JSON.stringify({ initialized, internalSnapshot, cleanRaceBytes, projectTmpRejected, liveAlias, checkoutFilterPreserved, atomicRaceCaptured,
     siblingRefused, dirtySnapshot, dirtyAgain: dirtyAgain.id,
     capturedDirtyBytes, changedSnapshotRefused, externalSnapshot, partialPinRefused, pinned: pinned.id,
     externalLayout: relative(externalMaterialized.app.dir, externalMaterialized.exactRoot),
