@@ -14,6 +14,7 @@ use crate::instance::{DepReads as Reads, Deps, Input};
 use exact_plan::{DerivesRow, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// Runner-side cache for top-level (`owner.is_none()`) cached child derives
 /// and evaluation counter across all cached child derives.
@@ -360,7 +361,7 @@ pub(crate) fn lookup(
     }
     let row_slots = owner_frames.last()?.row.as_ref()?;
     let storage = row_slots.borrow();
-    let entry = storage.derives.get(&(derive as u32))?;
+    let entry = storage.derives.as_ref()?.get(&(derive as u32))?;
     entry
         .snapshot
         .matches(env, owner_frames)
@@ -409,8 +410,9 @@ pub(crate) fn store(
         return value;
     };
     let mut storage = row_slots.borrow_mut();
-    let kept = keep(storage.derives.get(&(derive as u32)), value);
-    storage.derives.insert(
+    let derives = Rc::make_mut(storage.derives.get_or_insert_default());
+    let kept = keep(derives.get(&(derive as u32)), value);
+    derives.insert(
         derive as u32,
         CachedDerive {
             value: kept.clone(),

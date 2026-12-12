@@ -851,7 +851,20 @@ component Detail
         armed,
         "child task gated on cached derive should arm without borrowing panic"
     );
+    let (row, saved) = r.tree.as_ref().unwrap().save_storage().pop().unwrap();
+    let (_, copies) = crate::instance::count_allocations(|| saved.derives.clone());
+    assert_eq!(copies, 0, "a checkpoint should share the cached derives");
     r.advance(60.0).unwrap();
+    let gate = |owner: &vm::Owned| {
+        owner
+            .derives
+            .as_ref()
+            .unwrap()
+            .values()
+            .any(|entry| entry.value == Value::Bool(true))
+    };
+    assert!(gate(&saved));
+    assert!(!gate(&row.borrow()));
     let kernel = r.kernel();
     let key = kernel.find_first_by_test_id("ticks").unwrap();
     let node = kernel.node_by_key(key).unwrap();

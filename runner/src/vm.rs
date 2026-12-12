@@ -96,7 +96,7 @@ pub struct Owned {
     /// The task sites this instance owns.
     pub tasks: Vec<u32>,
     /// Cached values for child `derive` rows owned by this arm instance.
-    pub(crate) derives: BTreeMap<u32, CachedDerive>,
+    pub(crate) derives: Option<Rc<BTreeMap<u32, CachedDerive>>>,
 }
 
 impl PartialEq for Owned {
