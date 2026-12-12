@@ -352,6 +352,15 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
             controller.paintBackdrop()
         }
     }
+    #if os(iOS)
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        // UIKit can resize the navigation bar without laying out the dialog underneath it
+        if fitted != nil, navigationController != nil {
+            view.setNeedsLayout()
+        }
+    }
+    #endif
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         #if os(iOS)

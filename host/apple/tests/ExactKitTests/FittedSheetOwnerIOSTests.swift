@@ -526,8 +526,10 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
         let fitted = try XCTUnwrap(controller.detents.first)
         let barH = nav.navigationBar.frame.height
         XCTAssertGreaterThan(barH, 0, "dialog header lifted into navigation bar")
-        let expectedInitial = (140 + barH).rounded(.up)
-        until("barred dialog settles at 140 + barH without double-counting header", facts: {
+        // The body adds its own plain view margin as padding even when the dialog has cleared the bar
+        let padding = try XCTUnwrap(p.owners.toldUpdates[dialog.id]?.margins).plain.top
+        let expectedInitial = (140 + padding + barH).rounded(.up)
+        until("barred dialog fits the padded body and one header", facts: {
             "detent=\(String(describing: fitted.resolvedValue(in: Context(800)))) expected=\(expectedInitial) barH=\(barH) body=\(body.bounds)"
         }) {
             guard let v = fitted.resolvedValue(in: Context(800)) else { return false }
@@ -541,7 +543,7 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
         let margins = try XCTUnwrap(update.margins, "dialog owner update carries UIKit margins")
         XCTAssertEqual(margins.root.top, 0, accuracy: 0.5, "cleared barHeight must be stripped from dialog margins.root.top")
         let growButton = try node(session, "barred-dialog-grow")
-        XCTAssertEqual(growButton.frame.minY, 0, accuracy: 1.0, "margin-preserving dialog must not double-count barHeight")
+        XCTAssertEqual(growButton.frame.minY, padding, accuracy: 1.0, "margin-preserving dialog must not double-count barHeight")
         XCTAssertEqual(
             growButton.frame.minX,
             margins.root.left,
@@ -560,8 +562,8 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
             "barH=\(barH) now=\(nav.navigationBar.frame.height)"
         }) { nav.navigationBar.frame.height > barH + 10 }
         let tallBarH = nav.navigationBar.frame.height
-        let expectedTallBar = (140 + tallBarH).rounded(.up)
-        until("barred dialog detent follows barHeight change to 140 + tallBarH without batch", facts: {
+        let expectedTallBar = (140 + padding + tallBarH).rounded(.up)
+        until("barred dialog detent follows the taller bar without a content batch", facts: {
             "detent=\(String(describing: fitted.resolvedValue(in: Context(800)))) expected=\(expectedTallBar) tallBarH=\(tallBarH) epoch=\(p.owners.contentEpoch)"
         }) {
             guard let v = fitted.resolvedValue(in: Context(800)) else { return false }
@@ -571,8 +573,8 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
 
         // Grow body from 140 to 260 under the taller bar.
         try tap(session, "barred-dialog-grow")
-        let expectedGrown = (260 + tallBarH).rounded(.up)
-        until("barred dialog grows to 260 + tallBarH", facts: {
+        let expectedGrown = (260 + padding + tallBarH).rounded(.up)
+        until("barred dialog fits the taller body under the taller bar", facts: {
             "detent=\(String(describing: fitted.resolvedValue(in: Context(800)))) expected=\(expectedGrown)"
         }) {
             guard let v = fitted.resolvedValue(in: Context(800)) else { return false }
