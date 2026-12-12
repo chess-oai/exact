@@ -80,6 +80,12 @@ test('filterAppleRustLinkFlags omits a package library already linked by appleLi
   assert.deepEqual(appleXcodeLinkSetting(['-lvault'], { link: 'vault' }), []);
 });
 
+test('filterAppleRustLinkFlags drops clang\'s compiler runtime, which the linker cannot find by name', () => {
+  // As webrtc-sys's cc build reports it for an iOS simulator staticlib.
+  const flags = ['-framework', 'AVFoundation', '-lclang_rt.iossim', '-weak-lclang_rt.osx', '-lc++abi'];
+  assert.deepEqual(filterAppleRustLinkFlags(flags), ['-framework', 'AVFoundation', '-lc++abi']);
+});
+
 test('cargoDiagnosticFilter captures native-static-libs notes and suppresses only those notes when requested', () => {
   let kept = '';
   const captured = [];

@@ -480,9 +480,13 @@ export function captureArchiveNativeLibs(archive, runCompile) {
   return readNativeStaticLibs(archive, digest) ?? nativeStaticLibsFromBuilders(messages.filter(m => m.reason === 'build-script-executed').map(m => ({ libraries: m.linked_libs })));
 }
 
-/** Drop a package library's own link name (`appleLinkArgs` supplies its framework separately). */
+/** Drop a package library's own link name (`appleLinkArgs` supplies its framework separately) and
+ * clang's compiler runtime (`clang_rt.*`): a `cc` build script names it for the C compiler's own
+ * link, it lives in clang's resource directory, which is not on the linker's search path, and the
+ * Swift driver already links the runtime the target needs. */
 export function filterAppleRustLinkFlags(flags = [], library = null) {
   const skip = library?.link ?? null;
+  const keep = (name) => name !== skip && !name.startsWith('clang_rt.');
   const out = [];
   for (let i = 0; i < flags.length; i++) {
     const flag = flags[i];
@@ -490,9 +494,9 @@ export function filterAppleRustLinkFlags(flags = [], library = null) {
       const name = flags[++i];
       if (name !== skip) out.push(flag, name);
     } else if (flag.startsWith('-weak-l')) {
-      if (flag.slice(7) !== skip) out.push(flag);
+      if (keep(flag.slice(7))) out.push(flag);
     } else if (flag.startsWith('-l')) {
-      if (flag.slice(2) !== skip) out.push(flag);
+      if (keep(flag.slice(2))) out.push(flag);
     }
   }
   return out;
