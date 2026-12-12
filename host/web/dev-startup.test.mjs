@@ -16,7 +16,8 @@ import { openBrowserURL } from './dev-keys.mjs';
 import { prebuildCompilerSpawn, toolEnv } from '../../scripts/tools.mjs';
 import { applyStaticChange, applyStaticTreeChange, assetCards, devGenerationDigest, webEnvelope } from './serve.mjs';
 import { checkWebPlanBuffers } from '../web-js/module.mjs';
-import { createCargoWatcher } from '../web-js/dev-incremental.mjs';
+import { findMovedInput } from './dev-watch.mjs';
+import { createCargoWatcher, resolveWatchEvent } from '../web-js/dev-incremental.mjs';
 import { sealEnvelope } from '../../scripts/deploy.mjs';
 import { createHash } from 'node:crypto';
 mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
@@ -415,19 +416,21 @@ test.each([false, true])('JS receipt recovers from metadata errors and records C
 
 test('Cargo watchers ignore reads and observe edits through installed source links', () => {
   const source = readFileSync(resolve(root, 'host/web-js/dev.mjs'), 'utf8');
-  const times = source.slice(source.indexOf('const changedSince ='), source.indexOf('/** The inputs that moved'));
+  const times = source.slice(source.indexOf('const backendFile ='), source.indexOf('/** The inputs that moved'));
   const changed = source.slice(source.indexOf('  const changed = (base'), source.indexOf('  // The resident loop\'s start'));
   const watchStart = source.indexOf('\n  const packages = ');
   const watches = source.slice(watchStart, source.indexOf('  watchPackages(built.packages);', watchStart));
   const crate = '/app/node_modules/fixture/rust', file = `${crate}/src/lib.rs`, sdk = '/sdk/compiler', standaloneDir = '/outside/pkg', standalone = `${standaloneDir}/extra.rs`;
-  const entries = new Set([crate, file, `${crate}/src`, sdk, `${sdk}/src/lib.rs`, standaloneDir, standalone]), handlers = new Map(), edits = new Set();
+  const omitted = resolve(sdk, 'tests/demo');
+  const entries = new Set([resolve(omitted, 'main.rs'), crate, file, `${crate}/src`, sdk, `${sdk}/src/lib.rs`, standaloneDir, standalone]), handlers = new Map(), edits = new Set();
   let targetTime = 1;
   const old = { mtimeMs: 1, ctimeMs: 1, birthtimeMs: 1, isSymbolicLink: () => false };
   const env = { resolve, dirname, basename, sep, partitionWebRoots, createCargoWatcher: opts => createCargoWatcher({ ...opts, exists: path => entries.has(path) }), declaredSources: () => () => null, app: { dir: '/app', manifest: {} },
-    built: { packages: { roots: [crate, sdk, { file }, { file: standalone }], sources: [file, standalone] } }, edited: edits,
-    skipped: /(^|\/)(node_modules|target)(\/|$)/, settingsFile: () => false,
+    built: { packages: { roots: [crate, sdk, { file }, { file: standalone }, { exclude: omitted }], sources: [file, standalone] } }, edited: edits,
+    skipped: /(^|\/)(node_modules|target)(\/|$)/, resolveWatchEvent,
+    findMovedInput: (base, since, { movedSince, isSkipped }) => [...entries].find(path => path.startsWith(base + sep) && !isSkipped(path.slice(base.length + 1), path) && movedSince(path, since)),
     existsSync: path => entries.has(path),
-    lstatSync: path => { if (!entries.has(path)) throw Error('missing'); return { ...old, isSymbolicLink: () => path === file }; },
+    lstatSync: path => { if (!entries.has(path)) throw Error('missing'); return { ...old, mtimeMs: path.startsWith(omitted) ? 60_000 : 1, isSymbolicLink: () => path === file }; },
     statSync: path => { if (!entries.has(path)) throw Error('missing'); return { ...old, mtimeMs: path === file ? targetTime : 1 }; },
     Date: class extends Date { static now() { return 60_000; } },
     watch(path, options, callback) { handlers.set(path, callback ?? options); return { close() {} }; },
@@ -445,6 +448,7 @@ test('Cargo watchers ignore reads and observe edits through installed source lin
   expect(handlers.has(standaloneDir)).toBe(true);
   handlers.get(sdk)('change', 'compiler');
   handlers.get(sdk)('change', 'src/lib.rs');
+  handlers.get(sdk)('change', 'tests/demo/main.rs');
   handlers.get(crate)('change', 'src/lib.rs');
   expect([...edits]).toEqual([]);
   targetTime = 60_000;
@@ -462,7 +466,7 @@ test('Cargo watchers ignore reads and observe edits through installed source lin
 // links lead, which a watcher of the install never hears about: the loop watches the declared directory too.
 test('a Cargo watcher sees an edit made at a linked file: package\'s declared directory', async () => {
   const source = readFileSync(resolve(root, 'host/web-js/dev.mjs'), 'utf8');
-  const times = source.slice(source.indexOf('const changedSince ='), source.indexOf('/** The inputs that moved'));
+  const times = source.slice(source.indexOf('const backendFile ='), source.indexOf('/** The inputs that moved'));
   const changed = source.slice(source.indexOf('  const changed = (base'), source.indexOf('  // The resident loop\'s start'));
   const watchStart = source.indexOf('\n  const packages = ');
   const watches = source.slice(watchStart, source.indexOf('  watchPackages(built.packages);', watchStart));
@@ -485,7 +489,7 @@ test('a Cargo watcher sees an edit made at a linked file: package\'s declared di
     });
     const env = { resolve, dirname, basename, sep, existsSync, lstatSync, statSync, watch: watching, partitionWebRoots, createCargoWatcher, declaredSources, watchers, edited: edits,
       app: { dir: app, manifest: {} }, built: { packages: { roots: [crate, { file }], sources: [file] } },
-      skipped: /(^|\/)(node_modules|target)(\/|$)/, settingsFile: () => false, temporaryOfSource: () => false, OUTPUT: /^$/, INPUT_TREE: /^$/,
+      skipped: /(^|\/)(node_modules|target)(\/|$)/, resolveWatchEvent, findMovedInput, temporaryOfSource: () => false, OUTPUT: /^$/, INPUT_TREE: /^$/,
       stopYoungBuild() {}, rebuild() {}, setTimeout: () => 1, clearTimeout() {} };
     new Function('env', `const {${Object.keys(env).join(',')}} = env;
       const stopping = false, since = Date.now() + 1, movedSinceBuild = new Set(), appeared = new Set();

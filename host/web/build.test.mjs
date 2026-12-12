@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { chromium, webChanges, webInputDigests } from '../../scripts/agent-launch.mjs';
 import { need } from '../../scripts/coverage.mjs';
-import { versionFile, webSourceRoots } from './build.mjs';
+import { within } from '../../scripts/paths.mjs';
+import { partitionWebRoots, versionFile, webSourceRoots } from './build.mjs';
 import { checkWebPlanBuffers } from '../web-js/module.mjs';
 import { appSources, assetCards, captureAssets, webEnvelope } from './serve.mjs';
 import { sealEnvelope } from '../../scripts/deploy-signing.mjs';
@@ -678,6 +679,21 @@ test.each([false, true].flatMap(game => [null, WEB_TOOLCHAIN].map(toolchain => [
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 60_000); // Each case builds its fixture with Cargo, cold.
+
+test('web input scans exclude whole Cargo targets without hiding their siblings', () => {
+  const dir = resolve(root, 'tests'), target = resolve(dir, 'demo'), file = resolve(dir, 'test.rs');
+  const roots = [dir, { file }];
+  const { active, skipTarget } = partitionWebRoots([...roots, { exclude: target }, { exclude: file }]);
+  expect(active).toEqual(roots);
+  expect(skipTarget(target)).toBe(true);
+  expect(skipTarget(resolve(target, 'src/lib.rs'))).toBe(true);
+  expect(skipTarget(file)).toBe(true);
+  expect(skipTarget(dir)).toBe(false);
+  expect(skipTarget(resolve(dir, 'demo2/main.rs'))).toBe(false);
+  expect(skipTarget(resolve(dir, 'DEMO/main.rs'))).toBe(process.platform === 'win32');
+  const upper = resolve(dir, 'Übung'), lower = resolve(dir, 'übung/lib.rs');
+  expect(partitionWebRoots([{ exclude: upper }]).skipTarget(lower)).toBe(within(upper, lower));
+});
 
 test('web source discovery follows added, rewritten and removed Cargo records', () => {
   const dir = mkdtempSync(resolve(root, 'target/web-dep-inputs-'));

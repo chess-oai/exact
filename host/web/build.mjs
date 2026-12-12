@@ -343,7 +343,19 @@ export function partitionWebRoots(roots) {
     if (root.exclude) excluded.push(resolve(root.exclude));
     else active.push(root);
   }
-  return { active, skipTarget: path => excluded.some(dir => within(dir, path)) };
+  // Only ancestors can match. On Windows the folded key narrows the search,
+  // but within decides which names the host treats as equal.
+  const key = path => sep === '/' ? path : path.toLowerCase();
+  const targets = Map.groupBy(excluded, key);
+  const skipTarget = path => {
+    for (let at = key(resolve(path));;) {
+      if (targets.get(at)?.some(dir => within(dir, path))) return true;
+      const parent = dirname(at);
+      if (parent === at) return false;
+      at = parent;
+    }
+  };
+  return { active, skipTarget };
 }
 
 /** A receipt's `sources` (serve.mjs `appSources`): the app's files as the build ends, or null when one came or went

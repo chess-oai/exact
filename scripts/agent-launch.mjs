@@ -939,10 +939,10 @@ export function newerThan(since, roots, skip = () => false) {
     let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       if (NOT_INPUT.test(e.name)) continue;
-      const path = resolve(dir, e.name);
-      if (skip(path)) continue;
-      if (e.isDirectory()) { if (deep) walk(path, true); }
-      else if (e.isFile() && statSync(path).mtimeMs > since) out.push(shown(path));
+      const path = resolve(dir, e.name), directory = e.isDirectory();
+      if (skip(path, directory)) continue;
+      if (directory) { if (deep) walk(path, true); }
+      else if (e.isFile() && (since === -Infinity || statSync(path).mtimeMs > since)) out.push(shown(path));
     }
   };
   for (const root of roots) {
@@ -1153,7 +1153,7 @@ export function receiptChanges(receipt, app, { hashed = false, launch, retained 
 export function webInputs(app, js, since = -Infinity, roots = webSourceRoots(app, js), sourceInputs) {
   const { active, skipTarget } = partitionWebRoots(roots);
   // Each package is a root of its own; an enclosing package does not consume its other nested crates.
-  const dependencies = () => newerThan(since, active, path => existsSync(resolve(path, 'Cargo.toml')) || skipTarget(path));
+  const dependencies = () => newerThan(since, active, (path, directory) => skipTarget(path) || (directory && existsSync(resolve(path, 'Cargo.toml'))));
   if (app.manifest?.game) {
     const files = proofInputFiles(ROOT, app.dir).map(file => resolve(ROOT, file));
     const admitted = (since === -Infinity ? files : files.filter(file => Math.max(lstatSync(file, {throwIfNoEntry:false})?.mtimeMs ?? -Infinity, statSync(file, {throwIfNoEntry:false})?.mtimeMs ?? -Infinity) > since)).filter(file => !skipTarget(file));

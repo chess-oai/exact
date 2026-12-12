@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import { expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,9 +13,28 @@ import { BESIDE_APP_MARKER, generatedPin } from './app-shells.mjs';
 import { linkedBakeDir } from './linked-plan.mjs';
 import { bakeTarget, buildBake, pendingBuildInputs, resolveApp } from './app.mjs';
 import { pinned } from './test-workspace.mjs';
-import { receiptChanges, webChanges, webInputDigests, webInputPresent } from './agent-launch.mjs';
+import { receiptChanges, shown, webChanges, webInputDigests, webInputPresent, webInputs } from './agent-launch.mjs';
 import { replaceBuild } from '../host/web/serve.mjs';
 mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
+
+test('a full web input scan takes regular files from directory entries without probing each one', () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-web-scan-')));
+  const app = { dir: resolve(dir, 'app'), manifest: {} };
+  const dep = resolve(dir, 'dep'), source = resolve(dep, 'lib.rs'), nested = resolve(dep, 'nested');
+  try {
+    mkdirSync(app.dir);
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(source, '');
+    writeFileSync(resolve(nested, 'Cargo.toml'), '');
+    const stat = spyOn(fs, 'statSync'), exists = spyOn(fs, 'existsSync');
+    try {
+      expect(webInputs(app, true, -Infinity, [dep]).shared).toEqual([shown(source)]);
+      expect(stat).not.toHaveBeenCalledWith(source);
+      expect(exists).not.toHaveBeenCalledWith(resolve(source, 'Cargo.toml'));
+      expect(webInputs(app, true, Infinity, [dep]).shared).toEqual([]);
+    } finally { stat.mockRestore(); exists.mockRestore(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 // A recorded input in a tree the build copies whole is still one only when no part of its path from the tree's root is a
 // link, as the copy requires; elsewhere the build reads through links.
