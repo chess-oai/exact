@@ -241,8 +241,12 @@ final class GalleryUITests: XCTestCase {
             let start = origin.withOffset(CGVector(dx: scroll.frame.minX + 8, dy: shown.midY + offset / 2))
             start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -offset)), withVelocity: .slow, thenHoldForDuration: 0.25)
         }
-        XCTAssertTrue(visible(card.frame) && visible(zone.frame), "the card and the zone are both on screen: card \(card.frame), zone \(zone.frame)")
-        card.press(forDuration: 1.2, thenDragTo: zone)
+        let source = card.frame, target = zone.frame
+        XCTAssertTrue(visible(source) && visible(target), "the card and the zone are both on screen: card \(source), zone \(target)")
+        // Drag between the visible centers. Asking XCTest to reveal the entire drop zone can scroll the card offscreen.
+        let start = origin.withOffset(CGVector(dx: source.midX, dy: source.midY))
+        let end = origin.withOffset(CGVector(dx: target.midX, dy: target.midY))
+        start.press(forDuration: 1.2, thenDragTo: end)
         let text = app.staticTexts["drop-text"]
         XCTAssertTrue(text.waitForExistence(timeout: 10), "the drop arrived")
         XCTAssertEqual(text.label, "Text: Turn dragging on or off")
