@@ -414,7 +414,7 @@ export function createVirtualGen(root, here, gen, useCache = true) {
       return readFileSync(id, 'utf8');
     },
     plugin() {
-      const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const esc = dir => dir.split(sep).map(RegExp.escape).join('[\\\\/]');
       const loadIdRe = new RegExp(`^(?:${[...new Set([gen, realGen])].map(esc).join('|')})[\\\\/][^\\\\/]+$`);
       return {
         name: 'exact-virtual-gen',

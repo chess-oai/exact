@@ -257,9 +257,10 @@ export function settingInputs(app, env = process.env, { modules = new Map(), res
 }
 
 const capturedStageMaps = new Map();
-/** Drop the cached stage package-origin record for `path`. */
+/** Forget one edited map, or all maps when starting a new build. */
 export function invalidatePackageOriginCache(path) {
-  capturedStageMaps.delete(pathKey(canonicalPath(path)));
+  if (path === undefined) capturedStageMaps.clear();
+  else capturedStageMaps.delete(pathKey(canonicalPath(path)));
 }
 function readCapturedMap(path, parse, opts = {}) {
   const key = pathKey(canonicalPath(path, opts), opts);

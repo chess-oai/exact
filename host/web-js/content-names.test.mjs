@@ -119,7 +119,7 @@ need('chrome', chromium().unavailable)('an --inline build neutralizes HTML scrip
 test('the language head bundles modules the build staged only in memory', async () => {
   const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-language-head-')));
   try {
-    const gen = resolve(dir, 'gen');
+    const gen = resolve(dir, 'build [1]', '.gen');
     mkdirSync(gen, { recursive: true });
     writeFileSync(
       resolve(gen, 'language-assets.js'),
@@ -131,9 +131,7 @@ test('the language head bundles modules the build staged only in memory', async 
     vgen.write('fetch-table.js', "export const load = 'from-memory-fetch';\n");
     for (const file of ['strings.js', 'mount.js', 'fetch-table.js']) expect(existsSync(resolve(gen, file))).toBe(false);
     const script = await languageHead(gen, [['es', null], ['en', 'strings-en-12345678.json']], 'lang', 'app.js', [vgen.plugin()]);
-    expect(script).toContain('from-memory-strings');
-    expect(script).toContain('from-memory-mount');
-    expect(script).toContain('from-memory-fetch');
+    for (const name of ['strings', 'mount', 'fetch']) expect(script).toContain('from-memory-' + name);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -214,16 +212,16 @@ test('packageOrigin caches stage package maps across repeated lookups and invali
 
     const spy = spyOn(fs, 'readFileSync');
     try {
-      // Cold lookup reads each map once; 20 warm lookups do zero disk reads.
-      expect(packageOrigin(stage, fileA)).toBe(resolve(srcA, 'index.js'));
-      expect(packageOrigin(stage, nmFile)).toBe(resolve(app, 'node_modules/other/index.js'));
-      const coldReads = spy.mock.calls.filter(([p]) => p === pkgMap || p === pathsMap).length;
-      expect(coldReads).toBe(2);
-      for (let i = 0; i < 20; i++) {
+      const lookup = reads => {
         expect(packageOrigin(stage, fileA)).toBe(resolve(srcA, 'index.js'));
         expect(packageOrigin(stage, nmFile)).toBe(resolve(app, 'node_modules/other/index.js'));
-      }
-      expect(spy.mock.calls.filter(([p]) => p === pkgMap || p === pathsMap).length).toBe(coldReads);
+        expect(spy.mock.calls.filter(([p]) => p === pkgMap || p === pathsMap).length).toBe(reads);
+      };
+      for (let i = 0; i < 21; i++) lookup(2);
+      invalidatePackageOriginCache(pkgMap);
+      lookup(3);
+      invalidatePackageOriginCache();
+      lookup(5);
     } finally { spy.mockRestore(); }
 
     // Same-size rewrite + explicit invalidation refreshes immediately even if timestamps match.
