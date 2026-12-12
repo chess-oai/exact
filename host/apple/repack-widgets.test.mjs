@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { widgetBaseRefusal, widgetLayoutRefusal } from './repack.mjs';
-import { widgetExtensionInfo, widgetsDigest } from './widgets.mjs';
+import { entitlements } from './build.mjs';
+import { widgetAppKeys, widgetExtensionInfo, widgetsDigest } from './widgets.mjs';
 
 // widgety: a bare app with one systemSmall widget.
 const widgety = (manifest = {}) => ({ id: 'dev.exact.widgety', dir: '/nonexistent', displayName: 'Widgety', manifest: { widgets: [{ kind: 'counter', families: ['systemSmall'] }], ...manifest } });
@@ -48,6 +49,27 @@ test('a base and an upload that disagree about having widgets refuse instead of 
   expect(widgetLayoutRefusal(true, { plugIns: false, extension: false, core: false })).toContain('built without widgets');
   expect(widgetLayoutRefusal(true, { plugIns: true, extension: true, core: false })).toContain('built without widgets');
   expect(widgetLayoutRefusal(true, { plugIns: true, extension: true, core: true })).toBeNull();
+});
+
+test('an unsigned device archive leaves the widget Keychain group to the signer', () => {
+  const app = widgety();
+  const extension = { ...app, id: app.id + '.widgets', widgetAppId: app.id };
+  for (const target of [app, extension]) {
+    const unsigned = entitlements(target, null, false, null, { simulator: false });
+    expect(unsigned).not.toContain('keychain-access-groups');
+    expect(unsigned).not.toContain('SIMULATORX');
+    expect(unsigned).toContain(`<string>group.${app.id}</string>`);
+    const signed = entitlements(target, 'TEAM', false, null, { prefix: 'PREFIX' });
+    expect(signed).toContain(`<key>keychain-access-groups</key><array><string>PREFIX.${app.id}</string>`);
+    const simulator = entitlements(target, null, true, null, { simulator: true });
+    expect(simulator).toContain(`<key>keychain-access-groups</key><array><string>SIMULATORX.${app.id}</string><string>${app.id}</string>`);
+  }
+  const keys = widgetAppKeys(app, 'ios', { group: 'group.' + app.id, generation: 'g1' });
+  expect(keys).not.toHaveProperty('ExactKeychainAccessGroup');
+  expect(keys.ExactWidgetTypeScript).toBe(false);
+  const info = widgetExtensionInfo(app, { ...keys, CFBundleVersion: '1', CFBundleShortVersionString: '1.0',
+    MinimumOSVersion: '17.0', UIDeviceFamily: [1], CFBundleSupportedPlatforms: ['iPhoneOS'] });
+  expect(info).not.toContain('ExactKeychainAccessGroup');
 });
 
 test('the extension Info.plist is the app Info.plist\'s generation, versions and groups', () => {
