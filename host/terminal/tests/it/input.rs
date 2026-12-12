@@ -769,6 +769,13 @@ fn a_bound_input_edit_keeps_the_caret_after_the_inserted_character() {
     let frame = host.frame();
     assert_eq!(frame.grid.text().lines().next().unwrap().trim(), "abcZ");
     assert_eq!(frame.grid.cursor, Some((start + 2, row)));
+
+    host.paste("\u{301}");
+    host.key(Key::Char('x'));
+    assert_eq!(
+        host.frame().grid.text().lines().next().unwrap().trim(),
+        "ab\u{301}xcZ"
+    );
 }
 
 #[test]

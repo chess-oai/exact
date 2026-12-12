@@ -15,6 +15,7 @@ use crate::host::{After, Host, Key};
 use exact_kernel::{NodeRef, NodeType, PropId, ViewId};
 use exact_plan::EventKind;
 use exact_runner::{ControlValue, DataSource, Event};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Whether `node`'s bound `value` still shows the same text as `at`, the bound
@@ -159,7 +160,27 @@ impl<D: DataSource> Host<D> {
         )
     }
 
-    fn edit(&mut self, id: ViewId, change: impl FnOnce(&mut Vec<String>, &mut usize)) {
+    fn delete(&mut self, id: ViewId, range: impl FnOnce(&[&str], usize) -> Range<usize>) {
+        let previous = self.value(id);
+        let clusters: Vec<_> = previous.graphemes(true).collect();
+        let cut = range(&clusters, self.caret.min(clusters.len()));
+        let mut next = clusters[..cut.start].concat();
+        let byte = next.len();
+        next.extend(clusters[cut.end..].iter().copied());
+        self.edit(id, next, byte);
+    }
+
+    fn insert(&mut self, id: ViewId, text: &str) {
+        let mut next = self.value(id);
+        let byte = next
+            .grapheme_indices(true)
+            .nth(self.caret)
+            .map_or(next.len(), |(i, _)| i);
+        next.insert_str(byte, text);
+        self.edit(id, next, byte + text.len());
+    }
+
+    fn edit(&mut self, id: ViewId, next: String, byte: usize) {
         let Some((key, bound)) = self
             .kernel()
             .node(id)
@@ -167,20 +188,15 @@ impl<D: DataSource> Host<D> {
         else {
             return;
         };
-        let previous = self.value(id);
-        let mut clusters: Vec<String> = previous.graphemes(true).map(str::to_string).collect();
-        let mut caret = self.caret.min(clusters.len());
-        change(&mut clusters, &mut caret);
-        let next = clusters.concat();
         self.drafts.insert(id, (key, next.clone(), bound));
-        self.caret = caret;
+        // An inserted combining mark can join the preceding grapheme.
+        self.caret = next[..byte].graphemes(true).count();
         // `input=` hears every keystroke; `change=` hears the commit (Enter, blur).
         let receipt = self.runner.dispatch(
             id,
             Event::Input(ControlValue::Text(next.clone())).acted(self.act),
         );
-        let reconciled = receipt.is_ok_and(|r| r.reconcile_field == Some(key));
-        if reconciled {
+        if receipt.is_ok_and(|r| r.reconcile_field == Some(key)) {
             self.drafts.remove(&id);
         }
         self.after_commit();
@@ -197,11 +213,9 @@ impl<D: DataSource> Host<D> {
         }
         let accepted = self.value(id);
         if self.focus == Some(id) && accepted != next {
-            let carried = exact_runner::FieldSelection::at_end(
-                &next[..clusters[..caret].iter().map(String::len).sum()],
-            )
-            .through_rewrite(&next, &accepted)
-            .end as usize;
+            let carried = exact_runner::FieldSelection::at_end(&next[..byte])
+                .through_rewrite(&next, &accepted)
+                .end as usize;
             let mut units = 0;
             self.caret = accepted
                 .graphemes(true)
@@ -213,16 +227,6 @@ impl<D: DataSource> Host<D> {
                 })
                 .count();
         }
-    }
-
-    fn insert(&mut self, id: ViewId, text: &str) {
-        let pieces: Vec<String> = text.graphemes(true).map(str::to_string).collect();
-        self.edit(id, |v, at| {
-            for (i, p) in pieces.iter().enumerate() {
-                v.insert(*at + i, p.clone());
-            }
-            *at += pieces.len();
-        });
     }
 
     /// A paste: text for the focused field, never keys (a pasted letter
@@ -266,36 +270,21 @@ impl<D: DataSource> Host<D> {
     fn field_key(&mut self, f: ViewId, key: &Key) -> bool {
         let count = |h: &Self| h.value(f).graphemes(true).count();
         match key {
-            Key::Char(c) => {
-                self.insert(f, &c.to_string());
-            }
-            Key::Named("Backspace") => self.edit(f, |v, at| {
-                if *at > 0 {
-                    v.remove(*at - 1);
-                    *at -= 1;
-                }
-            }),
+            Key::Char(c) => self.insert(f, &c.to_string()),
+            Key::Named("Backspace") => self.delete(f, |_, at| at.saturating_sub(1)..at),
             Key::Named("Delete") | Key::Ctrl('d') if !self.value(f).is_empty() => {
-                self.edit(f, |v, at| {
-                    if *at < v.len() {
-                        v.remove(*at);
-                    }
-                })
+                self.delete(f, |v, at| at..(at + 1).min(v.len()))
             }
-            Key::Ctrl('u') => self.edit(f, |v, at| {
-                v.drain(..*at);
-                *at = 0;
-            }),
-            Key::Ctrl('w') => self.edit(f, |v, at| {
-                let mut start = *at;
+            Key::Ctrl('u') => self.delete(f, |_, at| 0..at),
+            Key::Ctrl('w') => self.delete(f, |v, at| {
+                let mut start = at;
                 while start > 0 && v[start - 1].trim().is_empty() {
                     start -= 1;
                 }
                 while start > 0 && !v[start - 1].trim().is_empty() {
                     start -= 1;
                 }
-                v.drain(start..*at);
-                *at = start;
+                start..at
             }),
             Key::Named("ArrowLeft") | Key::Ctrl('b') => {
                 self.caret = self.caret.min(count(self)).saturating_sub(1);
