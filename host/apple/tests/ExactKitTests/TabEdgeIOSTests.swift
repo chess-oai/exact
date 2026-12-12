@@ -748,11 +748,17 @@ final class TabEdgeIOSTests: XCTestCase {
             XCTAssertTrue(root.hitTest(rootPoint, with: nil) === native, "the root's hit test reaches the row")
             XCTAssertNil(context.contextMenuInteraction(rootInteraction, configurationForMenuAtLocation: rootPoint),
                          "the root's own interaction leaves the press")
-            XCTAssertNotNil(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point))
-            XCTAssertTrue(context.open?.source === root, "the mount's opens the root's menu")
+            // Keep each configuration until its menu is read: UIKit keeps it while the press can still show the menu,
+            // and one freed before its menu shows ends that menu
+            withExtendedLifetime(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point)) { configuration in
+                XCTAssertNotNil(configuration)
+                XCTAssertTrue(context.open?.source === root, "the mount's opens the root's menu")
+            }
             area.props["contextPopover"] = areaMenu
-            XCTAssertNotNil(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point))
-            XCTAssertTrue(context.open?.source === area, "a nearer menu takes the press")
+            withExtendedLifetime(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point)) { configuration in
+                XCTAssertNotNil(configuration)
+                XCTAssertTrue(context.open?.source === area, "a nearer menu takes the press")
+            }
             // The root's own long press, where it only listens, leaves the press to that nearer menu
             let rootHandlers = root.handlers
             root.props["contextPopover"] = rootMenu
